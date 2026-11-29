@@ -67,7 +67,7 @@ export interface QuickSearchSimItem {
   /** 2=Đang hoạt động, 3=Khoá 1 chiều, 4=Khoá 2 chiều, 5=Huỷ */
   status: VinaphoneSimStatus;
   imsi: number;
-  usagedData: number; // bytes
+  usagedData: number; // bytes (in binary)
   ratingPlanName: string;
   ratingPlanId: number;
   apnId: number | null;

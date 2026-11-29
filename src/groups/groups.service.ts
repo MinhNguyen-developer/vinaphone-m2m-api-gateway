@@ -6,8 +6,8 @@ import {
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateGroupDto } from './dto/create-group.dto';
 import { UpdateGroupDto } from './dto/update-group.dto';
-import { PaginatedResult } from 'src/types/common';
-import { Group, Prisma } from 'src/generated/prisma';
+import { PaginatedResult } from '../types/common';
+import { Group, Prisma } from '../generated/prisma';
 import { QueryGroupDto } from './dto/query-group.dto';
 import { getCurrentAccountId } from '../prisma/tenant-context';
 
@@ -127,14 +127,14 @@ export class GroupsService {
   async getSimIds(id: string) {
     await this.findOneOrThrow(id);
     const simGroups = await this.prisma.simGroup.findMany({
-      where: { groupId: id },
+      where: { groupId: id, accountId: getCurrentAccountId() },
       select: { simId: true },
     });
     return { data: simGroups.map((sg) => sg.simId) };
   }
 
-  async create(dto: CreateGroupDto) {
-    return this.prisma.$transaction(async (tx) => {
+  async create(dto: CreateGroupDto, transaction?: Prisma.TransactionClient) {
+    return this.inTransaction(transaction, async (tx) => {
       const simIds = await this.resolveSimIds(
         tx,
         dto.simIds,
@@ -142,10 +142,16 @@ export class GroupsService {
       );
       const group = await tx.group.create({
         data: {
+          accountId: getCurrentAccountId(),
           name: dto.name,
           description: dto.description,
           simGroups: simIds.length
-            ? { create: simIds.map((simId) => ({ simId })) }
+            ? {
+                create: simIds.map((simId) => ({
+                  accountId: getCurrentAccountId(),
+                  simId,
+                })),
+              }
             : undefined,
         },
         include: { _count: { select: { simGroups: true } } },
@@ -160,10 +166,13 @@ export class GroupsService {
     });
   }
 
-  async update(id: string, dto: UpdateGroupDto) {
-    await this.findOneOrThrow(id);
-
-    return this.prisma.$transaction(async (tx) => {
+  async update(
+    id: string,
+    dto: UpdateGroupDto,
+    transaction?: Prisma.TransactionClient,
+  ) {
+    return this.inTransaction(transaction, async (tx) => {
+      await this.findOneOrThrow(id, tx);
       const hasSimMembershipUpdate =
         dto.simIds !== undefined || dto.simIdentifiers !== undefined;
       const simIds = hasSimMembershipUpdate
@@ -171,7 +180,7 @@ export class GroupsService {
         : undefined;
 
       const group = await tx.group.update({
-        where: { id },
+        where: { id, accountId: getCurrentAccountId() },
         data: {
           ...(dto.name !== undefined && { name: dto.name }),
           ...(dto.description !== undefined && {
@@ -182,17 +191,23 @@ export class GroupsService {
 
       // If SIM identifiers are provided, replace all sim memberships.
       if (simIds !== undefined) {
-        await tx.simGroup.deleteMany({ where: { groupId: id } });
+        await tx.simGroup.deleteMany({
+          where: { groupId: id, accountId: getCurrentAccountId() },
+        });
         if (simIds.length > 0) {
           await tx.simGroup.createMany({
-            data: simIds.map((simId) => ({ simId, groupId: id })),
+            data: simIds.map((simId) => ({
+              accountId: getCurrentAccountId(),
+              simId,
+              groupId: id,
+            })),
             skipDuplicates: true,
           });
         }
       }
 
       const updated = await tx.group.findUnique({
-        where: { id },
+        where: { id, accountId: getCurrentAccountId() },
         include: { _count: { select: { simGroups: true } } },
       });
       return {
@@ -205,13 +220,76 @@ export class GroupsService {
     });
   }
 
-  async remove(id: string) {
-    await this.findOneOrThrow(id);
-    await this.prisma.group.delete({ where: { id } });
+  async remove(id: string, transaction?: Prisma.TransactionClient) {
+    const db = transaction ?? this.prisma;
+    await this.findOneOrThrow(id, db);
+    await db.group.delete({ where: { id, accountId: getCurrentAccountId() } });
   }
 
-  private async findOneOrThrow(id: string) {
-    const group = await this.prisma.group.findUnique({ where: { id } });
+  /** Partial membership operations deliberately never replace other members. */
+  async addSims(
+    id: string,
+    simIds: string[],
+    transaction?: Prisma.TransactionClient,
+  ) {
+    return this.inTransaction(transaction, async (db) => {
+      await this.findOneOrThrow(id, db);
+      const ids = await this.resolveSimIds(db, simIds);
+      return db.simGroup.createMany({
+        data: ids.map((simId) => ({
+          accountId: getCurrentAccountId(),
+          groupId: id,
+          simId,
+        })),
+        skipDuplicates: true,
+      });
+    });
+  }
+
+  async removeSims(
+    id: string,
+    simIds: string[],
+    transaction?: Prisma.TransactionClient,
+  ) {
+    return this.inTransaction(transaction, async (db) => {
+      await this.findOneOrThrow(id, db);
+      const ids = await this.resolveSimIds(db, simIds);
+      const members = await db.simGroup.findMany({
+        where: {
+          accountId: getCurrentAccountId(),
+          groupId: id,
+          simId: { in: ids },
+        },
+        select: { simId: true },
+      });
+      if (members.length !== ids.length)
+        throw new BadRequestException(
+          'Có SIM không thuộc nhóm được yêu cầu gỡ',
+        );
+      return db.simGroup.deleteMany({
+        where: {
+          accountId: getCurrentAccountId(),
+          groupId: id,
+          simId: { in: ids },
+        },
+      });
+    });
+  }
+
+  private inTransaction<T>(
+    transaction: Prisma.TransactionClient | undefined,
+    work: (db: Prisma.TransactionClient) => Promise<T>,
+  ): Promise<T> {
+    return transaction ? work(transaction) : this.prisma.$transaction(work);
+  }
+
+  private async findOneOrThrow(
+    id: string,
+    db: PrismaService | Prisma.TransactionClient = this.prisma,
+  ) {
+    const group = await db.group.findUnique({
+      where: { id, accountId: getCurrentAccountId() },
+    });
     if (!group) throw new NotFoundException(`Nhóm ${id} không tồn tại`);
     return group;
   }
@@ -233,6 +311,7 @@ export class GroupsService {
     if (identifiers.length > 0) {
       const sims = await db.sim.findMany({
         where: {
+          accountId: getCurrentAccountId(),
           OR: [
             { phoneNumber: { in: identifiers } },
             { internalImsi: { in: identifiers } },
@@ -243,8 +322,7 @@ export class GroupsService {
       const identifierToId = new Map<string, string>();
       sims.forEach((sim) => {
         identifierToId.set(sim.phoneNumber, sim.id);
-        if (sim.internalImsi)
-          identifierToId.set(sim.internalImsi, sim.id);
+        if (sim.internalImsi) identifierToId.set(sim.internalImsi, sim.id);
         resolvedIds.add(sim.id);
       });
 
@@ -261,7 +339,10 @@ export class GroupsService {
 
     if (resolvedIds.size > 0) {
       const existing = await db.sim.findMany({
-        where: { id: { in: Array.from(resolvedIds) } },
+        where: {
+          accountId: getCurrentAccountId(),
+          id: { in: Array.from(resolvedIds) },
+        },
         select: { id: true },
       });
       if (existing.length !== resolvedIds.size) {

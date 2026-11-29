@@ -2,6 +2,7 @@ import {
   Injectable,
   NotFoundException,
   ConflictException,
+  BadRequestException,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { Prisma } from '../generated/prisma';
@@ -49,9 +50,12 @@ export class SimCodesService {
     return { data, total, page, pageSize };
   }
 
-  async findOne(id: string) {
-    const simCode = await this.prisma.simCode.findUnique({
-      where: { id },
+  async findOne(
+    id: string,
+    db: PrismaService | Prisma.TransactionClient = this.prisma,
+  ) {
+    const simCode = await db.simCode.findUnique({
+      where: { id, accountId: getCurrentAccountId() },
       include: { _count: { select: { sims: true } } },
     });
     if (!simCode) throw new NotFoundException(`SimCode ${id} không tồn tại`);
@@ -61,7 +65,7 @@ export class SimCodesService {
   async getSimIds(id: string): Promise<{ data: string[] }> {
     const simCode = await this.findOne(id);
     const sims = await this.prisma.sim.findMany({
-      where: { simCodeLabel: simCode.code },
+      where: { accountId: getCurrentAccountId(), simCodeLabel: simCode.code },
       select: { id: true },
     });
     return { data: sims.map((s) => s.id) };
@@ -108,26 +112,30 @@ export class SimCodesService {
     return { data: sims, total, page, pageSize };
   }
 
-  async create(dto: CreateSimCodeDto) {
-    const existing = await this.prisma.simCode.findUnique({
-      where: {
-        accountId_code: {
+  async create(dto: CreateSimCodeDto, transaction?: Prisma.TransactionClient) {
+    return this.inTransaction(transaction, async (tx) => {
+      const existing = await tx.simCode.findUnique({
+        where: {
+          accountId_code: {
+            accountId: getCurrentAccountId(),
+            code: dto.code,
+          },
+        },
+      });
+      if (existing) {
+        throw new ConflictException(`Mã SIM "${dto.code}" đã tồn tại`);
+      }
+
+      const simCode = await tx.simCode.create({
+        data: {
           accountId: getCurrentAccountId(),
           code: dto.code,
+          description: dto.description,
         },
-      },
-    });
-    if (existing) {
-      throw new ConflictException(`Mã SIM "${dto.code}" đã tồn tại`);
-    }
-
-    return this.prisma.$transaction(async (tx) => {
-      const simCode = await tx.simCode.create({
-        data: { code: dto.code, description: dto.description },
       });
       if (dto.simIds?.length) {
         await tx.sim.updateMany({
-          where: { id: { in: dto.simIds } },
+          where: { accountId: getCurrentAccountId(), id: { in: dto.simIds } },
           data: { simCodeLabel: simCode.code },
         });
       }
@@ -135,20 +143,28 @@ export class SimCodesService {
     });
   }
 
-  async update(id: string, dto: UpdateSimCodeDto) {
-    const simCode = await this.findOne(id);
-    if (dto.code) {
-      const existing = await this.prisma.simCode.findFirst({
-        where: { code: dto.code, NOT: { id } },
-      });
-      if (existing) {
-        throw new ConflictException(`Mã SIM "${dto.code}" đã tồn tại`);
+  async update(
+    id: string,
+    dto: UpdateSimCodeDto,
+    transaction?: Prisma.TransactionClient,
+  ) {
+    return this.inTransaction(transaction, async (tx) => {
+      const simCode = await this.findOne(id, tx);
+      if (dto.code) {
+        const existing = await tx.simCode.findFirst({
+          where: {
+            accountId: getCurrentAccountId(),
+            code: dto.code,
+            NOT: { id },
+          },
+        });
+        if (existing) {
+          throw new ConflictException(`Mã SIM "${dto.code}" đã tồn tại`);
+        }
       }
-    }
 
-    return this.prisma.$transaction(async (tx) => {
       const updated = await tx.simCode.update({
-        where: { id },
+        where: { id, accountId: getCurrentAccountId() },
         data: {
           ...(dto.code && { code: dto.code }),
           ...('description' in dto && { description: dto.description ?? null }),
@@ -159,18 +175,24 @@ export class SimCodesService {
       // Replace SIM membership when simIds is explicitly provided
       if (dto.simIds !== undefined) {
         await tx.sim.updateMany({
-          where: { simCodeLabel: simCode.code },
+          where: {
+            accountId: getCurrentAccountId(),
+            simCodeLabel: simCode.code,
+          },
           data: { simCodeLabel: null },
         });
         if (dto.simIds.length > 0) {
           await tx.sim.updateMany({
-            where: { id: { in: dto.simIds } },
+            where: { accountId: getCurrentAccountId(), id: { in: dto.simIds } },
             data: { simCodeLabel: newCode },
           });
         }
       } else if (dto.code && dto.code !== simCode.code) {
         await tx.sim.updateMany({
-          where: { simCodeLabel: simCode.code },
+          where: {
+            accountId: getCurrentAccountId(),
+            simCodeLabel: simCode.code,
+          },
           data: { simCodeLabel: newCode },
         });
       }
@@ -179,12 +201,83 @@ export class SimCodesService {
     });
   }
 
-  async remove(id: string) {
-    const simCode = await this.findOne(id);
-    await this.prisma.sim.updateMany({
-      where: { simCodeLabel: simCode.code },
-      data: { simCodeLabel: null },
+  async remove(id: string, transaction?: Prisma.TransactionClient) {
+    return this.inTransaction(transaction, async (db) => {
+      const simCode = await this.findOne(id, db);
+      await db.sim.updateMany({
+        where: { accountId: getCurrentAccountId(), simCodeLabel: simCode.code },
+        data: { simCodeLabel: null },
+      });
+      return db.simCode.delete({
+        where: { id, accountId: getCurrentAccountId() },
+      });
     });
-    return this.prisma.simCode.delete({ where: { id } });
+  }
+
+  async assignSims(
+    id: string,
+    simIds: string[],
+    transaction?: Prisma.TransactionClient,
+  ) {
+    return this.inTransaction(transaction, async (db) => {
+      const code = await this.findOne(id, db);
+      const ids = await this.validateSimIds(db, simIds);
+      return db.sim.updateMany({
+        where: {
+          accountId: getCurrentAccountId(),
+          id: { in: ids },
+          OR: [{ simCodeLabel: null }, { NOT: { simCodeLabel: code.code } }],
+        },
+        data: { simCodeLabel: code.code },
+      });
+    });
+  }
+
+  async unassignSims(
+    id: string,
+    simIds: string[],
+    transaction?: Prisma.TransactionClient,
+  ) {
+    return this.inTransaction(transaction, async (db) => {
+      const code = await this.findOne(id, db);
+      const ids = await this.validateSimIds(db, simIds);
+      const count = await db.sim.count({
+        where: {
+          accountId: getCurrentAccountId(),
+          id: { in: ids },
+          simCodeLabel: code.code,
+        },
+      });
+      if (count !== ids.length)
+        throw new BadRequestException(
+          'Có SIM không thuộc mã SIM được yêu cầu gỡ',
+        );
+      return db.sim.updateMany({
+        where: {
+          accountId: getCurrentAccountId(),
+          id: { in: ids },
+          simCodeLabel: code.code,
+        },
+        data: { simCodeLabel: null },
+      });
+    });
+  }
+
+  private async validateSimIds(db: Prisma.TransactionClient, simIds: string[]) {
+    const ids = [...new Set(simIds)];
+    if (
+      (await db.sim.count({
+        where: { accountId: getCurrentAccountId(), id: { in: ids } },
+      })) !== ids.length
+    )
+      throw new BadRequestException('Có SIM không tồn tại');
+    return ids;
+  }
+
+  private inTransaction<T>(
+    transaction: Prisma.TransactionClient | undefined,
+    work: (db: Prisma.TransactionClient) => Promise<T>,
+  ): Promise<T> {
+    return transaction ? work(transaction) : this.prisma.$transaction(work);
   }
 }

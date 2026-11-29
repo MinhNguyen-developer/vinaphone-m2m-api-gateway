@@ -9,6 +9,7 @@ dayjs.extend(utc);
 import { MonthlyDataUsage, Prisma, Sim } from '../generated/prisma/index.js';
 import { SimStatus } from '../types/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { getCurrentAccountId } from '../prisma/tenant-context';
 import { QuerySimDto } from './dto/query-sim.dto';
 import { QueryAllSimsDto } from './dto/query-all-sims.dto';
 import { parseSortParam } from './dto/query-sim.dto';
@@ -385,6 +386,52 @@ export class SimsService {
     });
   }
 
+  /** AI-safe assignment: status only; NEW never runs the destructive reset flow. */
+  async setInternalStatus(
+    ids: string[],
+    status: number,
+    transaction?: Prisma.TransactionClient,
+  ) {
+    if (
+      !Number.isInteger(status) ||
+      status < SimStatus.NEW ||
+      status > SimStatus.PENDING_LOCK
+    )
+      throw new BadRequestException('Trạng thái nội bộ không hợp lệ');
+    const work = async (db: Prisma.TransactionClient) => {
+      const uniqueIds = [...new Set(ids)];
+      const sims = await db.sim.findMany({
+        where: { accountId: getCurrentAccountId(), id: { in: uniqueIds } },
+        select: { id: true, status: true },
+      });
+      if (sims.length !== uniqueIds.length)
+        throw new BadRequestException('Có SIM không tồn tại');
+      if (
+        status === SimStatus.CONFIRMED &&
+        sims.some(
+          (sim) =>
+            sim.status !== SimStatus.ACTIVE &&
+            sim.status !== SimStatus.CONFIRMED,
+        )
+      )
+        throw new BadRequestException('Chỉ có thể xác nhận SIM đã hoạt động');
+      const changed = sims
+        .filter((sim) => sim.status !== status)
+        .map((sim) => sim.id);
+      if (!changed.length) return { count: 0 };
+      return db.sim.updateMany({
+        where: { accountId: getCurrentAccountId(), id: { in: changed } },
+        data: {
+          status,
+          ...(status === SimStatus.CONFIRMED
+            ? { confirmedAt: new Date() }
+            : {}),
+        },
+      });
+    };
+    return transaction ? work(transaction) : this.prisma.$transaction(work);
+  }
+
   async batchUpdateStatus(dto: BatchUpdateSimStatusDto) {
     const { ids, status } = dto;
 
@@ -675,8 +722,7 @@ export class SimsService {
       id: sim.id,
       phoneNumber: sim.phoneNumber,
       imsi: sim.imsi,
-      internalImsi:
-        sim.internalImsi ?? (sim.imsi ? sim.imsi.slice(-10) : null),
+      internalImsi: sim.internalImsi ?? (sim.imsi ? sim.imsi.slice(-10) : null),
       contractCode: sim.contractCode,
       productCode: sim.productCode,
       masterSimCode: sim.masterSimCode,
