@@ -84,6 +84,7 @@ Với tên gần giống, dùng fuzzy matching có giới hạn và xếp hạng
 - Đếm số SIM khớp phạm vi, số có bản ghi dung lượng hợp lệ, số thiếu bản ghi/null và số giá trị âm bị loại. 0 hợp lệ vẫn là 0; không có giá trị hợp lệ thì sum/avg/min/max là null và hiển thị “Chưa có dữ liệu”.
 - Không bổ sung thống kê quota/dung lượng còn lại trong phase này: dữ liệu hạn mức của gói dùng chung cần đối soát nguồn trước. Agent giải thích giới hạn khi được hỏi, không suy ra từ nguồn khác hoặc thay hạn mức thiếu bằng 0.
 - Các con số là tổng hợp dữ liệu đang lưu. Cảnh báo không thể xác nhận độ mới/độ đúng của 0 lịch sử do schema và luồng sync hiện tại chưa lưu đủ provenance; có đủ hàng không đồng nghĩa vừa sync thành công. Thời điểm query không được gọi là thời điểm sync.
+- Khi backend hỏi lại tháng, lưu tham chiếu nội bộ tới tin nhắn user gốc. Câu trả lời chỉ chứa một tháng hợp lệ có thể tiếp tục phạm vi đọc của yêu cầu đó sau khi kiểm tra ownership/status; tháng lấy từ câu trả lời mới, tên tài nguyên lấy từ nguyên văn yêu cầu gốc. Không ghép toàn bộ history, không suy ra quyền từ lời assistant tự do và không khôi phục quyền ghi; câu trả lời tự do/yêu cầu mới đi qua luồng bình thường. Metadata này không lộ ra UI và không cần DTO mới.
 - Không sửa sync, chuyển nhánh hay mang các thay đổi sync từ nhánh khác vào phase này. Nếu cần đảm bảo đối soát upstream, đó là phần việc tiếp theo có thay đổi nguồn dữ liệu.
 
 ## Agent, lưu kết quả và API
@@ -121,6 +122,7 @@ Không SQL/HTTP tuỳ ý, không RAG/agent phụ/service Python, không semantic
 3. Hai account có dữ liệu tương tự không thể search/count/aggregate/phân trang lẫn nhau, kể cả sửa UUID hoặc payload request. Result trong message/session khác bị từ chối.
 4. Tổng và bucket chính xác trên toàn bộ tập khớp, nhóm chồng lấn không nhân bản tổng; có nhóm rỗng, bucket null, tổng/page rỗng và top N có tie.
 5. Monthly sum/avg/min/max/top có coverage, 0/null/thiếu/âm đúng nghĩa, không fallback sang usedMB, không trộn chủ/thành viên hoặc tháng khác. Tháng vắng bắt buộc hỏi lại; báo rõ giới hạn dữ liệu lịch sử.
+   Luồng hai lượt “Thống kê dung lượng nhóm VN38” → hỏi tháng → “2026-11” giữ đúng nhóm; không kế thừa scope cho lời đáp tự do hoặc quyền sửa dữ liệu, không dùng source khác tài khoản/hội thoại.
 6. Structured result persist/lease/idempotency/mất stream/schema cũ, giới hạn payload và trace tool mới có regression proof. Không tự thực thi CRUD từ kết quả search.
 7. Test service/schema/agent/HTTP với fake model; test tích hợp PostgreSQL cho aggregate/relations/count/tenant và timeout. Test frontend API/state/card, build/typecheck hai repo; UI thử bảng trong panel hẹp/rộng bằng dữ liệu giả, không gửi thêm dữ liệu SIM thật đến OpenAI.
 8. Exact VN37 ưu tiên khi tồn tại; chỉ có VN38 thì trả gợi ý và chưa query/prepare lên VN38. Một ứng viên hoặc điểm cao vẫn chờ chọn; nhiều tên gần giống/chuẩn hoá trùng không tự chọn. Tên không liên quan không được gợi ý tuỳ tiện; vượt trần fuzzy yêu cầu thu hẹp, không cắt một phần dữ liệu để xếp hạng giả.
