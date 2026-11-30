@@ -1,10 +1,38 @@
+import { randomUUID } from 'node:crypto';
 import { AIMessageChunk } from '@langchain/core/messages';
 import { AiAgentService } from './ai-agent.service';
 import { deferred } from './ai-conversations.test-utils';
 
 function setup() {
+  const id = randomUUID();
+  const search = jest.fn().mockResolvedValue({ data: [{ id: 'group' }] });
+  const query = {
+    execute: jest.fn(async (input, context) => {
+      const { data } = await search(input.resource, input.query);
+      const initial = {
+        id,
+        title: 'Groups',
+        description: 'TEST',
+        readAt: new Date().toISOString(),
+        total: data.length,
+        notices: [],
+        summary: [],
+      };
+      return {
+        stored: { version: 1, id, input, context, initial },
+        result: {
+          ...initial,
+          version: 1,
+          columns: [],
+          rows: data,
+          page: 1,
+          pageSize: 20,
+        },
+      };
+    }),
+  };
   const domain = {
-    search: jest.fn().mockResolvedValue({ data: [{ id: 'group' }] }),
+    search,
     prepare: jest.fn().mockResolvedValue({
       command: { operation: 'remove_group_sims' },
       snapshot: 'snapshot',
@@ -18,7 +46,11 @@ function setup() {
   const config = {
     get: (key: string) => ({ 'ai.apiKey': 'key', 'ai.model': 'model' })[key],
   };
-  const service = new AiAgentService(domain as any, config as any);
+  const service = new AiAgentService(
+    domain as any,
+    config as any,
+    query as any,
+  );
   const model = {
     invoke: jest.fn().mockResolvedValue({ content: 'buffered' }),
     stream: jest.fn(),
@@ -34,7 +66,15 @@ function setup() {
   });
   const events: any[] = [];
   const run = () =>
-    (service.run as any)([], undefined, (event: unknown) => events.push(event));
+    (service.run as any)(
+      [],
+      {
+        conversationId: randomUUID(),
+        userText: 'Gỡ toàn nhóm TEST',
+        bindings: [],
+      },
+      (event: unknown) => events.push(event),
+    );
   return { domain, model, events, run };
 }
 

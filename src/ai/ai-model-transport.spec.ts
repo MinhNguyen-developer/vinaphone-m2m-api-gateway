@@ -16,6 +16,14 @@ describe('OpenAI request compatibility', () => {
         assert.equal(body.max_output_tokens, 2000);
         assert.equal(Object.hasOwn(body, 'max_tokens'), false);
         assert(String(url).endsWith('/responses'));
+        const search=body.tools.find(t=>t.name==='search_resources');
+        const stats=body.tools.find(t=>t.name==='query_statistics');
+        assert(search && stats);
+        assert(search.parameters.properties.filters && search.parameters.properties.page && search.parameters.properties.pageSize && search.parameters.properties.sort && search.parameters.properties.top);
+        assert(stats.parameters.properties.month && stats.parameters.properties.metric && stats.parameters.properties.groupBy && stats.parameters.properties.anyOf);
+        assert(!body.tools.some(t=>/confirm|execute|select/i.test(t.name)));
+        assert(!search.parameters.properties.bindings && !search.parameters.properties.accountId && !search.parameters.properties.sql);
+
         return new Response(JSON.stringify({
           id:'resp_test',object:'response',created_at:1,status:'completed',model:${JSON.stringify(model)},
           output:[{type:'message',id:'msg_test',role:'assistant',status:'completed',content:[{type:'output_text',text:'Kiểm tra thành công',annotations:[]}]}],

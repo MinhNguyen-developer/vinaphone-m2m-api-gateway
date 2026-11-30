@@ -1,3 +1,8 @@
+import type {
+  AiQuerySummary,
+  AiResolutionView,
+  AiTargetBinding,
+} from './ai-query.types';
 export type AiCell = string | number | null;
 export interface AiColumn {
   key: string;
@@ -38,6 +43,8 @@ export interface AiMessageView {
   status: 'processing' | 'completed' | 'failed';
   requestId: string;
   createdAt: string;
+  queryResults?: AiQuerySummary[];
+  resolution?: AiResolutionView;
   actionId?: string;
   exportColumns?: AiColumn[];
   importId?: string;
@@ -84,6 +91,8 @@ export type AiSelection =
   | { type: 'group'; target: string }
   | { type: 'import'; importId: string };
 export interface AiTurnContext {
+  userText?: string;
+  bindings?: AiTargetBinding[];
   conversationId: string;
   importId?: string;
   importName?: string;

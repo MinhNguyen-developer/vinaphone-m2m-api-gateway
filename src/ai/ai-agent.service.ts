@@ -1,5 +1,7 @@
 import {
   BadGatewayException,
+  BadRequestException,
+  Optional,
   HttpException,
   Injectable,
   Logger,
@@ -8,6 +10,21 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { z } from 'zod';
 import { AiDomainService } from './ai-domain.service';
+import { AiQueryService } from './ai-query.service';
+import { aiQuerySchema } from './ai-query.schema';
+import { verifiedQueryMonth } from './ai-query-month';
+import { readQueryPayload } from './ai-query-payload';
+import {
+  AiResolutionRequired,
+  AiResourceResolverService,
+} from './ai-resource-resolver.service';
+import type {
+  AiLookupContext,
+  AiQueryInput,
+  AiReadIntent,
+  AiStoredQuery,
+  AiStoredResolution,
+} from './ai-query.types';
 import { aiCommandSchema } from './ai-command.schema';
 import { AI_EXPORT_COLUMNS } from './ai.types';
 import { randomUUID } from 'node:crypto';
@@ -22,13 +39,25 @@ import type {
 
 export interface AiAgentResult {
   content: string;
+  queries?: AiStoredQuery[];
+  resolution?: AiStoredResolution;
   prepared?: PreparedAction;
   exportColumns?: AiColumn[];
   usage: { inputTokens: number; outputTokens: number };
 }
+const paging = {
+  page: z.number().int().min(1).max(100000).optional(),
+  pageSize: z.union([z.literal(20), z.literal(50), z.literal(100)]).optional(),
+};
 const searchSchema = z.strictObject({
-  resource: z.enum(['sims', 'groups', 'sim_codes']),
-  query: z.string().trim().max(200),
+  ...aiQuerySchema.shape,
+  kind: z.literal('search').optional(),
+  ...paging,
+});
+const statisticsSchema = z.strictObject({
+  ...aiQuerySchema.shape,
+  kind: z.literal('statistics').optional(),
+  ...paging,
 });
 const proposalSchema = z.strictObject({ command: aiCommandSchema });
 const publicText = (content: unknown): string => {
@@ -57,7 +86,8 @@ Status nội bộ: 1=Mới,2=Đang hoạt động,3=Đã xác nhận,4=Đã hủ
 Định danh phải là chuỗi giữ số0 đầu: SĐT, IMSI gốc hoặc IMSI nội bộ. Không tự sửa/tạo định danh. Chỉ thực hiện đúng phạm vi user nêu; không tự bỏ SIM lỗi.
 Export cần phạm vi và cột. Nếu thiếu cột, gọi export_columns rồi hỏi user chọn; không mặc định tất cả. Không hỏi lại cột user đã nêu. Nếu thiếu phạm vi, hỏi user chọn SIM/nhóm/mã/bộ lọc hay toàn bộ tài khoản. 'IMSI' là imsi gốc, internalImsi là IMSI nội bộ. Không dùng tất cả tài khoản nếu user chưa yêu cầu rõ.
 Khi tool báo không tìm thấy, không hợp lệ hoặc quá giới hạn, giải thích và hỏi lại; không né giới hạn bằng cách tự chia nhỏ thao tác.
-Kết quả prepare_action là preview chờ duyệt, không phải thực thi. Không gửi dữ liệu đầy đủ hàng nghìn SIM vào câu trả lời.`;
+Kết quả prepare_action là preview chờ duyệt, không phải thực thi. Không gửi dữ liệu đầy đủ hàng nghìn SIM vào câu trả lời.
+Tra cứu phân trang dùng search_resources, thống kê dùng query_statistics. Kết quả summary/total/notices là số liệu có thẩm quyền; rows chỉ là tối đa 5 mẫu, không được suy tổng từ mẫu. Không có SQL tự do. Truy vấn tháng dùng đúng một tháng YYYY-MM; nếu user chưa nêu tháng, phải hỏi lại. Tháng này/tháng trước dựa trên ngày Việt Nam server cung cấp, không dùng usedMB thay dữ liệu tháng. Không tự đổi tên thiếu sang gợi ý, không dùng UUID hoặc định danh đầy đủ từ kết quả tìm kiếm để sửa phạm vi user. Lựa chọn tài nguyên và xác nhận CRUD chỉ có ở giao diện; không có tool xác nhận.`;
 
 @Injectable()
 export class AiAgentService {
@@ -65,6 +95,8 @@ export class AiAgentService {
   constructor(
     private readonly domain: AiDomainService,
     private readonly config: ConfigService,
+    @Optional() private readonly queries?: AiQueryService,
+    @Optional() private readonly resolver?: AiResourceResolverService,
   ) {}
 
   private async createModel() {
@@ -92,8 +124,18 @@ export class AiAgentService {
         function: {
           name: 'search_resources',
           description:
-            'Tìm SIM, nhóm nội bộ hoặc mã SIM của tài khoản hiện tại. Kết quả giới hạn để nhận diện.',
+            'Tìm SIM/nhóm/mã SIM với bộ lọc và phân trang. Mẫu tối đa 5 dòng; total/summary/notices có thẩm quyền. Không chọn gợi ý hay mở rộng định danh để ghi.',
           parameters: parameters(searchSchema),
+          strict: false,
+        },
+      },
+      {
+        type: 'function',
+        function: {
+          name: 'query_statistics',
+          description:
+            'Đếm và thống kê dung lượng MonthlyDataUsage của tài khoản. Dung lượng cần một tháng YYYY-MM rõ ràng, thiếu tháng phải hỏi lại. Dữ liệu SIM chủ được tách riêng, không suy tổng từ mẫu.',
+          parameters: parameters(statisticsSchema),
           strict: false,
         },
       },
@@ -169,9 +211,13 @@ export class AiAgentService {
     context?: AiTurnContext,
     emit: AiObserver = () => {},
   ): Promise<AiAgentResult> {
+    const turnDate = new Date();
     const model = await this.createModel();
     const messages: any[] = [
-      { role: 'system', content: PROMPT },
+      {
+        role: 'system',
+        content: PROMPT + '\n' + this.calendarContext(turnDate),
+      },
       ...(context?.importId
         ? [
             {
@@ -190,6 +236,7 @@ export class AiAgentService {
         .map((m) => ({ role: m.role, content: m.content.slice(0, 6000) })),
     ];
     let prepared: PreparedAction | undefined;
+    const queries: AiStoredQuery[] = [];
     let exportColumns: AiColumn[] | undefined;
     let toolCount = 0;
     const usage = { inputTokens: 0, outputTokens: 0 };
@@ -240,6 +287,7 @@ export class AiAgentService {
             ? 'Mình đã chuẩn bị đề xuất. Hãy kiểm tra danh sách và thay đổi bên dưới trước khi xác nhận.'
             : raw.slice(0, 6000) || 'Bạn hãy nêu rõ thao tác và SIM cần xử lý.',
           prepared,
+          ...(!prepared && queries.length ? { queries } : {}),
           exportColumns,
           usage,
         };
@@ -252,24 +300,80 @@ export class AiAgentService {
             'Yêu cầu cần quá nhiều bước; hãy chia thành các yêu cầu rõ hơn.',
           );
         signal.throwIfAborted();
+        const toolContext = context
+          ? { ...context, bindings: structuredClone(context.bindings ?? []) }
+          : undefined;
         let result: unknown;
+        let intent: AiReadIntent | undefined;
+        let lookup: AiLookupContext | undefined;
         try {
-          if (toolCall.name === 'search_resources') {
-            const input = searchSchema.parse(toolCall.args);
-            result = await this.track(
+          if (
+            toolCall.name === 'search_resources' ||
+            toolCall.name === 'query_statistics'
+          ) {
+            const raw = toolCall.args as Record<string, unknown>;
+            if (!raw || typeof raw !== 'object' || Array.isArray(raw))
+              throw new BadRequestException('Tham số truy vấn không hợp lệ');
+            if (
+              (this.needsMonth(raw) || raw.month !== undefined) &&
+              !verifiedQueryMonth(
+                toolContext?.userText ?? '',
+                raw.month,
+                turnDate,
+              )
+            )
+              return {
+                content:
+                  'Bạn muốn xem dung lượng tháng nào? Hãy nêu một tháng và năm (YYYY-MM), hoặc tháng này/tháng trước.',
+                usage,
+              };
+            const parsed = (
+              toolCall.name === 'search_resources'
+                ? searchSchema
+                : statisticsSchema
+            ).parse(raw);
+            const { page, pageSize, ...input } = parsed;
+            intent = {
+              type: 'query',
+              input: aiQuerySchema.parse({
+                ...input,
+                kind:
+                  toolCall.name === 'search_resources'
+                    ? 'search'
+                    : 'statistics',
+              }),
+            };
+            lookup = this.lookup(toolContext);
+            await this.resolveFilters(intent.input, lookup);
+            if (!this.queries)
+              throw new BadRequestException('Dịch vụ truy vấn chưa sẵn sàng');
+            const output = await this.track(
               emit,
-              'search_resources',
-              `Tìm ${input.resource}: ${input.query || '(không có từ khoá)'}`,
-              () => this.domain.search(input.resource, input.query),
-              (value) => value.data.length,
+              toolCall.name,
+              'Đọc dữ liệu tài khoản',
+              () =>
+                this.queries!.execute(
+                  (intent as { type: 'query'; input: AiQueryInput }).input,
+                  lookup!,
+                  page,
+                  pageSize,
+                ),
+              (v) => v.result.total,
             );
+            queries.push(output.stored);
+            readQueryPayload({ queries });
+            result = {
+              ...output.result,
+              rows: output.result.rows.slice(0, 5),
+              sampleOnly: true,
+            };
           } else if (toolCall.name === 'export_columns') {
             z.strictObject({}).parse(toolCall.args);
             exportColumns = await this.track(
               emit,
               'export_columns',
               'Đọc các cột có thể xuất',
-              async () => AI_EXPORT_COLUMNS.map((c) => ({ ...c })),
+              () => Promise.resolve(AI_EXPORT_COLUMNS.map((c) => ({ ...c }))),
               (value) => value.length,
             );
             result = { columns: exportColumns, requiresSelection: true };
@@ -277,6 +381,8 @@ export class AiAgentService {
             if (prepared) throw new Error('Mỗi lượt chỉ chuẩn bị một đề xuất.');
             const input = proposalSchema.parse(toolCall.args);
             const command = input.command as AiCommand;
+            intent = { type: 'command', command };
+            lookup = this.lookup(toolContext);
             const target =
               'target' in command
                 ? command.target
@@ -287,7 +393,7 @@ export class AiAgentService {
               emit,
               'prepare_action',
               `Chuẩn bị đề xuất ${command.operation}${target ? `: ${target}` : ''} (chưa thực hiện)`,
-              () => this.domain.prepare(command, context),
+              () => this.domain.prepare(command, toolContext),
               (value) => value.preview.total,
             );
             result = {
@@ -304,6 +410,15 @@ export class AiAgentService {
             };
           }
         } catch (error) {
+          if (error instanceof AiResolutionRequired && intent && lookup) {
+            return this.clarification(
+              error,
+              intent,
+              lookup,
+              context?.importId,
+              usage,
+            );
+          }
           if (error instanceof z.ZodError)
             result = {
               error:
@@ -326,6 +441,134 @@ export class AiAgentService {
     throw new BadGatewayException(
       'Trợ lý đã đạt giới hạn xử lý. Hãy nêu yêu cầu cụ thể hơn.',
     );
+  }
+
+  private calendarContext(turnDate: Date) {
+    const now = new Date(turnDate.getTime() + 7 * 3600000);
+    const today = now.toISOString().slice(0, 10),
+      current = today.slice(0, 7);
+    const previous = new Date(
+      Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, 1),
+    )
+      .toISOString()
+      .slice(0, 7);
+    return `Ngày Việt Nam: ${today}; tháng này: ${current}; tháng trước: ${previous}.`;
+  }
+  private lookup(context?: AiTurnContext): AiLookupContext {
+    if (typeof context?.userText !== 'string')
+      throw new BadRequestException(
+        'Thiếu nội dung yêu cầu do server xác thực',
+      );
+    return { userText: context.userText, bindings: (context.bindings ??= []) };
+  }
+  private needsMonth(raw: Record<string, unknown>) {
+    const branches = [
+      raw.filters,
+      ...(Array.isArray(raw.anyOf) ? (raw.anyOf as unknown[]) : []),
+    ];
+    return (
+      raw.metric === 'monthlyUsage' ||
+      (raw.sort as { field?: string })?.field === 'monthlyUsedMB' ||
+      branches.some((f) => f && typeof f === 'object' && 'monthlyUsedMB' in f)
+    );
+  }
+  private async resolveFilters(input: AiQueryInput, context: AiLookupContext) {
+    const branches = [
+      ...(input.filters ? [{ filters: input.filters, path: 'filters' }] : []),
+      ...(input.anyOf ?? []).map((filters, i) => ({
+        filters,
+        path: `anyOf.${i}`,
+      })),
+    ];
+    for (const { filters, path } of branches)
+      for (const [key, resource] of [
+        ['groups', 'groups'],
+        ['simCodes', 'sim_codes'],
+      ] as const) {
+        for (const [i, target] of (filters[key] ?? []).entries()) {
+          if (!this.resolver)
+            throw new BadRequestException(
+              'Dịch vụ chọn tài nguyên chưa sẵn sàng',
+            );
+          const binding = await this.resolver.resolve(
+            resource,
+            target,
+            `${path}.${key}.${i}`,
+            context,
+          );
+          context.bindings.splice(
+            0,
+            context.bindings.length,
+            ...context.bindings.filter((b) => b.slot !== binding.slot),
+            binding,
+          );
+        }
+      }
+  }
+  private clarification(
+    error: AiResolutionRequired,
+    intent: AiReadIntent,
+    context: AiLookupContext,
+    importId: string | undefined,
+    usage: AiAgentResult['usage'],
+  ): AiAgentResult {
+    const resolution: AiStoredResolution = {
+      ...error.view,
+      version: 1,
+      intent: structuredClone(intent),
+      context: structuredClone(context),
+      ...(importId ? { importId } : {}),
+    };
+    readQueryPayload({ resolution });
+    return {
+      content:
+        'Chưa tìm thấy tài nguyên chính xác. Hãy chọn đúng tài nguyên bên dưới hoặc nhập lại yêu cầu.',
+      resolution,
+      usage,
+    };
+  }
+  /** Called only with a persisted, tenant-verified selection, never with model input. */
+  async resume(
+    resolution: AiStoredResolution,
+    context: AiTurnContext,
+  ): Promise<AiAgentResult> {
+    const lookup = this.lookup(context),
+      usage = { inputTokens: 0, outputTokens: 0 };
+    try {
+      if (resolution.intent.type === 'command') {
+        const prepared = await this.domain.prepare(
+          resolution.intent.command,
+          context,
+        );
+        return {
+          content: 'Mình đã chuẩn bị đề xuất. Hãy kiểm tra trước khi xác nhận.',
+          prepared,
+          usage,
+        };
+      }
+      await this.resolveFilters(resolution.intent.input, lookup);
+      if (!this.queries)
+        throw new BadRequestException('Dịch vụ truy vấn chưa sẵn sàng');
+      const { stored } = await this.queries.execute(
+        resolution.intent.input,
+        lookup,
+      );
+      return {
+        content: 'Kết quả truy vấn theo phạm vi đã chọn.',
+        queries: [stored],
+        usage,
+      };
+    } catch (error) {
+      if (error instanceof AiResolutionRequired)
+        return this.clarification(
+          error,
+          resolution.intent,
+          lookup,
+          resolution.importId,
+          usage,
+        );
+      throw error;
+    }
   }
 
   private async track<T>(

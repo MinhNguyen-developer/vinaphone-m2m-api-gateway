@@ -52,9 +52,14 @@ describe('AI model is proposal-only', () => {
         ],
       })
       .mockResolvedValueOnce({ content: 'Đã sửa!' });
-    const result = await service.run([
-      { role: 'user', content: 'Khóa SIM 0123' },
-    ]);
+    const result = await service.run(
+      [{ role: 'user', content: 'Khóa SIM 0123' }],
+      {
+        conversationId: '10000000-0000-4000-8000-000000000001',
+        userText: 'Khóa SIM 0123',
+        bindings: [],
+      },
+    );
     expect(result.prepared).toEqual(prepared);
     expect(result.content).not.toContain('Đã sửa!');
     expect(domain.prepare).toHaveBeenCalledTimes(1);

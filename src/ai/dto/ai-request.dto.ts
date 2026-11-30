@@ -1,6 +1,10 @@
+import { BadRequestException } from '@nestjs/common';
 import { Transform, Type } from 'class-transformer';
 import {
   IsInt,
+  IsIn,
+  ValidateNested,
+  IsDefined,
   IsBoolean,
   IsOptional,
   IsString,
@@ -19,6 +23,17 @@ export class AiPageDto {
   @Max(100)
   pageSize?: number;
 }
+export class AiResultPageDto extends AiPageDto {
+  @IsOptional()
+  @Type(() => Number)
+  @IsIn([20, 50, 100])
+  declare pageSize?: number;
+}
+export class AiResourceSelectionDto {
+  @IsUUID('4') sourceMessageId!: string;
+  @IsUUID('4') resolutionId!: string;
+  @IsUUID('4') candidateId!: string;
+}
 export class AiMessageDto {
   @IsUUID('4') requestId!: string;
   @Transform(({ value }: { value: unknown }) =>
@@ -29,6 +44,23 @@ export class AiMessageDto {
   @MaxLength(6000)
   content!: string;
   @IsOptional() @IsUUID('4') importId?: string;
+  @IsOptional()
+  @IsDefined()
+  @ValidateNested()
+  @Type(() => AiResourceSelectionDto)
+  @Transform(({ value }: { value: unknown }) => {
+    if (
+      !value ||
+      typeof value !== 'object' ||
+      Array.isArray(value) ||
+      Object.keys(value).some(
+        (k) => !['sourceMessageId', 'resolutionId', 'candidateId'].includes(k),
+      )
+    )
+      throw new BadRequestException('Lựa chọn tài nguyên không hợp lệ');
+    return value;
+  })
+  selection?: AiResourceSelectionDto;
 }
 export class AiConversationPageDto extends AiPageDto {
   @IsOptional()

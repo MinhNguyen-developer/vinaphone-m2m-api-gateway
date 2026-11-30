@@ -10,7 +10,9 @@ import {
   Patch,
   Res,
   HttpCode,
+  UseGuards,
 } from '@nestjs/common';
+import { ThrottlerGuard } from '@nestjs/throttler';
 import { ConfigService } from '@nestjs/config';
 import type { Response } from 'express';
 import { isAiDebugEnvironment, streamAiTurn } from './ai-stream';
@@ -20,6 +22,7 @@ import { AiActionsService } from './ai-actions.service';
 import {
   AiMessageDto,
   AiPageDto,
+  AiResultPageDto,
   AiArchiveDto,
   AiConversationPageDto,
 } from './dto/ai-request.dto';
@@ -55,6 +58,24 @@ export class AiController {
       dto.requestId,
       dto.content,
       dto.importId,
+      undefined,
+      dto.selection,
+    );
+  }
+  @Get('conversations/:id/messages/:messageId/results/:resultId')
+  @UseGuards(ThrottlerGuard)
+  result(
+    @Param('id', new ParseUUIDPipe()) id: string,
+    @Param('messageId', new ParseUUIDPipe()) messageId: string,
+    @Param('resultId', new ParseUUIDPipe()) resultId: string,
+    @Query() query: AiResultPageDto,
+  ) {
+    return this.conversations.readResult(
+      id,
+      messageId,
+      resultId,
+      query.page,
+      query.pageSize,
     );
   }
   @Patch('conversations/:id') archive(
@@ -82,6 +103,7 @@ export class AiController {
           dto.content,
           dto.importId,
           emit,
+          dto.selection,
         ),
     );
   }

@@ -1,5 +1,6 @@
 import {
   ConflictException,
+  Optional,
   HttpException,
   Injectable,
   Logger,
@@ -13,6 +14,10 @@ import { lockConversation, assertIdle } from './ai-session-lock';
 import { AiActionsService, asJson } from './ai-actions.service';
 import { AiAgentService } from './ai-agent.service';
 import type { AiAgentResult } from './ai-agent.service';
+import { AiQueryService } from './ai-query.service';
+import { AiResourceResolverService } from './ai-resource-resolver.service';
+import { readQueryPayload, publicResolution } from './ai-query-payload';
+import type { AiResourceSelection, AiStoredResolution } from './ai-query.types';
 import { AiLimits } from './ai-limits';
 import type { AiColumn, AiMessageView } from './ai.types';
 import { safeObserver } from './ai-stream.types';
@@ -39,6 +44,8 @@ export class AiConversationsService {
     private readonly actions: AiActionsService,
     private readonly agent: AiAgentService,
     private readonly limits: AiLimits,
+    @Optional() private readonly queries?: AiQueryService,
+    @Optional() private readonly resolver?: AiResourceResolverService,
   ) {}
 
   async create() {
@@ -126,19 +133,43 @@ export class AiConversationsService {
     content: string,
     importId?: string,
     observer?: AiObserver,
+    selection?: AiResourceSelection,
   ): Promise<TurnResult> {
     const accountId = getCurrentAccountId();
     // Account row locking serializes claims across all conversations and gateway processes.
     // It is released before acquiring a process slot or contacting the provider.
     const claim = await this.prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM accounts WHERE id = ${accountId}::uuid FOR UPDATE`;
-      await lockConversation(tx, accountId, id);
+      const conversation = await lockConversation(tx, accountId, id);
+      if (conversation.archivedAt)
+        throw new ConflictException(
+          'Hội thoại đã lưu trữ; hãy khôi phục trước khi gửi',
+        );
       const now = new Date();
       await this.expireAbandoned(tx, accountId, now);
       const existing = await tx.aiMessage.findFirst({
         where: { accountId, conversationId: id, requestId, role: 'user' },
       });
       if (existing) {
+        const savedSelection = (
+          existing.payload as { selection?: AiResourceSelection } | null
+        )?.selection;
+        if (selection || savedSelection) {
+          if (
+            !selection ||
+            !savedSelection ||
+            selection.sourceMessageId !== savedSelection.sourceMessageId ||
+            selection.resolutionId !== savedSelection.resolutionId ||
+            selection.candidateId !== savedSelection.candidateId ||
+            (importId !== undefined &&
+              importId !==
+                (existing.payload as { importId?: string })?.importId)
+          )
+            throw new ConflictException(
+              'Mã yêu cầu đã được dùng cho lựa chọn khác',
+            );
+          return { existing: this.turnResult(id, requestId, existing.status) };
+        }
         if (
           existing.content !== content ||
           ((existing.payload as { importId?: string } | null)?.importId ??
@@ -148,6 +179,21 @@ export class AiConversationsService {
             'Mã yêu cầu đã được dùng cho nội dung khác',
           );
         return { existing: this.turnResult(id, requestId, existing.status) };
+      }
+      const choice = selection
+        ? await this.claimSelection(
+            tx,
+            accountId,
+            id,
+            requestId,
+            selection,
+            importId,
+          )
+        : undefined;
+      if (choice?.existing) return { existing: choice.existing };
+      if (choice) {
+        content = choice.content;
+        importId = choice.resolution.importId;
       }
       const active = await tx.aiConversation.findFirst({
         where: {
@@ -193,15 +239,16 @@ export class AiConversationsService {
           role: 'user',
           status: 'processing',
           content,
-          ...(selectedImport
-            ? {
-                payload: asJson({
+          payload: asJson({
+            ...(selection ? { selection } : {}),
+            ...(selectedImport
+              ? {
                   importId: selectedImport.id,
                   importName: selectedImport.filename,
                   importTotal: selectedImport.simCount,
-                }),
-              }
-            : {}),
+                }
+              : {}),
+          }),
         },
       });
       const history = await tx.aiMessage.findMany({
@@ -217,8 +264,11 @@ export class AiConversationsService {
       });
       return {
         messageId: message.id,
+        resolution: choice?.resolution,
         context: {
           conversationId: id,
+          userText: choice?.resolution.context.userText ?? content,
+          bindings: choice?.resolution.context.bindings ?? [],
           ...(selectedImport
             ? {
                 importId: selectedImport.id,
@@ -244,12 +294,14 @@ export class AiConversationsService {
     const startedAt = Date.now();
     try {
       release = this.limits.acquire(accountId);
-      const result = await this.agent.run(claim.history!, claim.context, emit);
+      const result = claim.resolution
+        ? await this.agent.resume(claim.resolution, claim.context)
+        : await this.agent.run(claim.history, claim.context, emit);
       const outcome = await this.finish(
         accountId,
         id,
         requestId,
-        claim.messageId!,
+        claim.messageId,
         result,
       );
       this.logger.log(
@@ -284,6 +336,133 @@ export class AiConversationsService {
     } finally {
       release?.();
     }
+  }
+
+  async readResult(
+    id: string,
+    messageId: string,
+    resultId: string,
+    page = 1,
+    pageSize = 20,
+  ) {
+    const accountId = getCurrentAccountId();
+    const stored = await this.prisma.$transaction(async (tx) => {
+      const conversation = await tx.aiConversation.findFirst({
+        where: { id, accountId },
+      });
+      if (!conversation)
+        throw new NotFoundException('Không tìm thấy hội thoại');
+      const message = await tx.aiMessage.findFirst({
+        where: {
+          id: messageId,
+          accountId,
+          conversationId: id,
+          role: 'assistant',
+          status: 'completed',
+        },
+      });
+      if (!message) throw new NotFoundException('Không tìm thấy kết quả');
+      const query = readQueryPayload(message.payload).queries?.find(
+        (q) => q.id === resultId,
+      );
+      if (!query) throw new NotFoundException('Không tìm thấy kết quả');
+      return query;
+    });
+    if (!this.queries)
+      throw new NotFoundException('Không tìm thấy dịch vụ truy vấn');
+    return this.queries.read(stored, page, pageSize);
+  }
+
+  private async claimSelection(
+    tx: Prisma.TransactionClient,
+    accountId: string,
+    id: string,
+    requestId: string,
+    selection: AiResourceSelection,
+    importId?: string,
+  ) {
+    const source = await tx.aiMessage.findFirst({
+      where: {
+        id: selection.sourceMessageId,
+        accountId,
+        conversationId: id,
+        role: 'assistant',
+        status: 'completed',
+      },
+    });
+    if (!source) throw new NotFoundException('Không tìm thấy yêu cầu lựa chọn');
+    const resolution = readQueryPayload(source.payload).resolution as
+      | AiStoredResolution
+      | undefined;
+    if (!resolution || resolution.id !== selection.resolutionId)
+      throw new NotFoundException('Không tìm thấy yêu cầu lựa chọn');
+    if (importId !== undefined && importId !== resolution.importId)
+      throw new ConflictException('Không thể đổi danh sách của yêu cầu đã lưu');
+    if (resolution.selection) {
+      if (resolution.selection.candidateId !== selection.candidateId)
+        throw new ConflictException(
+          'Lựa chọn đã được dùng cho tài nguyên khác',
+        );
+      const original = await tx.aiMessage.findFirst({
+        where: {
+          accountId,
+          conversationId: id,
+          requestId: resolution.selection.requestId,
+          role: 'user',
+        },
+      });
+      if (!original) throw new ConflictException('Lựa chọn không còn khả dụng');
+      return {
+        existing: this.turnResult(id, original.requestId, original.status),
+        resolution,
+        content: '',
+      };
+    }
+    if (!this.resolver)
+      throw new ConflictException('Dịch vụ chọn tài nguyên chưa sẵn sàng');
+    const binding = await this.resolver.verifyChoice(
+      publicResolution(resolution),
+      selection.candidateId,
+      tx,
+    );
+    const updated: AiStoredResolution = {
+      ...resolution,
+      status: 'selected',
+      selectedId: binding.id,
+      selection: { candidateId: binding.id, requestId },
+    };
+    const envelope = readQueryPayload({
+      ...(source.payload as object),
+      resolution: updated,
+    });
+    const consumed = await tx.aiMessage.updateMany({
+      where: {
+        id: source.id,
+        accountId,
+        conversationId: id,
+        role: 'assistant',
+        status: 'completed',
+        payload: { equals: source.payload! },
+      },
+      data: { payload: asJson({ ...(source.payload as object), ...envelope }) },
+    });
+    if (!consumed.count)
+      throw new ConflictException('Lựa chọn đã thay đổi; hãy tải lại');
+    return {
+      resolution: {
+        ...resolution,
+        context: {
+          userText: resolution.context.userText,
+          bindings: [
+            ...resolution.context.bindings.filter(
+              (b) => b.slot !== binding.slot,
+            ),
+            binding,
+          ],
+        },
+      },
+      content: `Chọn ${resolution.resource === 'groups' ? 'nhóm' : 'mã SIM'}: ${binding.label}`,
+    };
   }
 
   async archive(id: string, archived: boolean) {
@@ -387,7 +566,21 @@ export class AiConversationsService {
       importName?: string;
       importTotal?: number;
     } | null;
+    const reads =
+      row.role === 'assistant' && row.status === 'completed'
+        ? readQueryPayload(row.payload)
+        : {};
     return {
+      ...(reads.queries?.length
+        ? { queryResults: reads.queries.map((q) => q.initial) }
+        : {}),
+      ...(reads.resolution
+        ? {
+            resolution: publicResolution(
+              reads.resolution as AiStoredResolution,
+            ),
+          }
+        : {}),
       id: row.id,
       requestId: row.requestId,
       role: row.role as AiMessageView['role'],
@@ -481,6 +674,14 @@ export class AiConversationsService {
         await this.expireAbandoned(tx, accountId, new Date(), id);
         return this.turnResult(id, requestId, 'failed');
       }
+      const reads = readQueryPayload({
+        queries: result.queries,
+        resolution: result.resolution,
+      });
+      if (result.resolution && result.prepared)
+        throw new ConflictException(
+          'Không thể vừa chọn tài nguyên vừa chuẩn bị thao tác',
+        );
       const action = result.prepared
         ? await this.actions.create(tx, id, sourceMessageId, result.prepared)
         : undefined;
@@ -504,6 +705,7 @@ export class AiConversationsService {
           status: 'completed',
           content: result.content.slice(0, 6000),
           payload: asJson({
+            ...(!action ? reads : {}),
             ...(action ? { actionId: action.id } : {}),
             ...(result.exportColumns
               ? { exportColumns: result.exportColumns }

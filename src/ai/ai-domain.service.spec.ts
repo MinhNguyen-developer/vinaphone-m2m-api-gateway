@@ -629,3 +629,44 @@ describe('AI domain proposal safety', () => {
     expect(f.db.sim.findMany).not.toHaveBeenCalled();
   });
 });
+
+describe('server user text identifier evidence', () => {
+  it.each(['Khóa 0912345', 'Khóa 0912345679', 'Khóa X0912345678Y'])(
+    'does not expand or correct %s into another full identifier',
+    async (userText) => {
+      const f = fixture();
+      await expect(
+        f.inTenant(() =>
+          f.service.prepare(
+            {
+              operation: 'set_sim_status',
+              status: 5,
+              identifiers: ['0912345678'],
+            },
+            { conversationId: G, userText, bindings: [] } as any,
+          ),
+        ),
+      ).rejects.toMatchObject({ status: 400 });
+    },
+  );
+});
+
+describe('explicit phone normalization evidence', () => {
+  it.each(['Khóa +84 (912)345-678', 'Khóa 0912 345 678', 'Khóa 0912345678'])(
+    'keeps accepted existing phone formatting %s',
+    async (userText) => {
+      const f = fixture();
+      const prepared = await f.inTenant(() =>
+        f.service.prepare(
+          {
+            operation: 'set_sim_status',
+            status: 5,
+            identifiers: ['0912345678'],
+          },
+          { conversationId: G, userText, bindings: [] },
+        ),
+      );
+      expect(prepared.command.simIds).toEqual([S1]);
+    },
+  );
+});

@@ -11,9 +11,10 @@ export async function streamAiTurn(
   conversationId: string,
   requestId: string,
   debug: boolean,
-  run: (
-    emit: AiObserver,
-  ) => Promise<{ status: 'processing' | 'completed' | 'failed' }>,
+  run: (emit: AiObserver) => Promise<{
+    status: 'processing' | 'completed' | 'failed';
+    requestId?: string;
+  }>,
 ): Promise<void> {
   response.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   response.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -50,7 +51,13 @@ export async function streamAiTurn(
   try {
     emit({ type: 'ready', debug });
     const result = await run(emit);
-    emit({ type: 'result', status: result.status });
+    emit({
+      type: 'result',
+      status: result.status,
+      ...(result.requestId && result.requestId !== requestId
+        ? { canonicalRequestId: result.requestId }
+        : {}),
+    });
   } catch (error) {
     const status = error instanceof HttpException ? error.getStatus() : 500;
     emit({

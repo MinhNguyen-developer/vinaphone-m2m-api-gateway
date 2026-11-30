@@ -1,3 +1,4 @@
+import { ThrottlerModule } from '@nestjs/throttler';
 import { Test } from '@nestjs/testing';
 import { ConfigModule } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
@@ -134,6 +135,7 @@ integration('AI assistant with real PostgreSQL', () => {
           ],
         }),
         AuthModule,
+        ThrottlerModule.forRoot([{ ttl: 60000, limit: 100 }]),
         AiModule,
       ],
     }).compile();

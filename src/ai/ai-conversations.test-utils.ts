@@ -21,6 +21,8 @@ export function conversationStore() {
         return Object.entries(value).every(
           ([operator, target]: [string, any]) => {
             const actual = row[key];
+            if (operator === 'equals')
+              return JSON.stringify(actual) === JSON.stringify(target);
             if (operator === 'in') return target.includes(actual);
             if (operator === 'not') return actual !== target;
             if (operator === 'gt') return actual != null && actual > target;

@@ -10,6 +10,10 @@ import { getCurrentAccountId } from '../prisma/tenant-context';
 import { GroupsService } from '../groups/groups.service';
 import { SimCodesService } from '../sim-codes/sim-codes.service';
 import { SimsService } from '../sims/sims.service';
+import {
+  AiResourceResolverService,
+  hasLiteralEvidence,
+} from './ai-resource-resolver.service';
 import { aiCommandSchema } from './ai-command.schema';
 import { aiImportRowSchema } from './ai-import.schema';
 import { phoneForms, resolveImportRows } from './ai-import-resolver';
@@ -111,6 +115,9 @@ export class AiDomainService {
     private readonly groups: GroupsService,
     private readonly simCodes: SimCodesService,
     private readonly sims: SimsService,
+    private readonly resolver: AiResourceResolverService = new AiResourceResolverService(
+      prisma,
+    ),
   ) {}
 
   async prepare(
@@ -125,6 +132,31 @@ export class AiDomainService {
           result.error.issues.map((issue) => issue.message).join('; '),
       );
     const command = result.data as AiCommand;
+    if (context?.userText !== undefined) {
+      const identifiers =
+        'identifiers' in command
+          ? command.identifiers
+          : command.operation === 'export_sims' &&
+              command.scope.type === 'identifiers'
+            ? command.scope.identifiers
+            : undefined;
+      const tokens =
+        context.userText.match(
+          /(?<![\p{L}\p{N}_])\+?\d(?:[\d(). -]*\d)?(?![\p{L}\p{N}_])/gu,
+        ) ?? [];
+      for (const identifier of identifiers ?? []) {
+        const normalized = normalizedIdentifier(identifier);
+        if (
+          !hasLiteralEvidence(context.userText, identifier) &&
+          !tokens.some((token) =>
+            phoneForms(normalizedIdentifier(token)).includes(normalized),
+          )
+        )
+          throw new BadRequestException(
+            'Định danh đầy đủ không có trong yêu cầu hiện tại; hãy nhập rõ từng SIM hoặc chọn nhóm/danh sách',
+          );
+      }
+    }
     return this.prisma.$transaction(
       async (db) => {
         const resolved: ResolvedAiCommand = {
@@ -143,7 +175,13 @@ export class AiDomainService {
             ? 'group'
             : 'simCode';
           resolved.targetId = (
-            await this.resolveTarget(db, resource, command.target)
+            await this.resolveTarget(
+              db,
+              resource,
+              command.target,
+              context,
+              'target',
+            )
           ).id;
         }
         if ('identifiers' in command && command.identifiers?.length)
@@ -158,6 +196,8 @@ export class AiDomainService {
               db,
               'group',
               command.selection.target,
+              context,
+              'selection.target',
             );
             resolved.sourceGroupId = source.id;
             resolved.simIds = await this.groupMemberIds(db, source.id);
@@ -213,17 +253,27 @@ export class AiDomainService {
               accountId: getCurrentAccountId(),
             };
             if (scope.type === 'group') {
-              const group = await this.resolveTarget(db, 'group', scope.target);
+              const group = await this.resolveTarget(
+                db,
+                'group',
+                scope.target,
+                context,
+                'scope.target',
+              );
               where.simGroups = {
                 some: { accountId: getCurrentAccountId(), groupId: group.id },
               };
+              resolved.scopeDescription = `Nhóm: ${group.name}`;
             } else if (scope.type === 'simCode') {
               const code = await this.resolveTarget(
                 db,
                 'simCode',
                 scope.target,
+                context,
+                'scope.target',
               );
               where.simCodeLabel = code.code;
+              resolved.scopeDescription = `Mã SIM: ${code.code}`;
             } else if (scope.type === 'filters')
               Object.assign(where, scope.filters);
             resolved.simIds = await this.scopeIds(db, where, EXPORT_LIMIT);
@@ -458,7 +508,26 @@ export class AiDomainService {
     db: Db,
     resource: 'group' | 'simCode',
     target: string,
+    context?: AiTurnContext,
+    slot = 'target',
   ): Promise<any> {
+    if (context?.userText !== undefined) {
+      context.bindings ??= [];
+      const binding = await this.resolver.resolve(
+        resource === 'group' ? 'groups' : 'sim_codes',
+        target,
+        slot,
+        { userText: context.userText, bindings: context.bindings },
+        db,
+      );
+      context.bindings.splice(
+        0,
+        context.bindings.length,
+        ...context.bindings.filter((b) => b.slot !== slot),
+        binding,
+      );
+      return this.targetById(db, resource, binding.id, false);
+    }
     const accountId = getCurrentAccountId();
     const field = resource === 'group' ? 'name' : 'code';
     const where = {
