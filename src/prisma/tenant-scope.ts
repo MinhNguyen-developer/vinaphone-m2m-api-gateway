@@ -16,6 +16,8 @@ const TENANT_MODELS = new Set([
   'Contract',
   'MonthlyDataUsage',
   'SyncJobState',
+  'SyncRun',
+  'SyncRunIssue',
 ]);
 
 export function isTenantModel(model: string): boolean {

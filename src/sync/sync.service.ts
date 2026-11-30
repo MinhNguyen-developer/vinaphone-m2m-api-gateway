@@ -8,6 +8,8 @@ import { SimStatus } from '../types/common';
 import { AlertsService } from '../alerts/alerts.service';
 import { AuthService } from '../auth/auth.service';
 import { getCurrentAccountId, runWithTenant } from '../prisma/tenant-context';
+import { bytesToMB } from './usage-units';
+import { syncAccountLocks } from './sync-lock';
 import type {
   QuickSearchSimItem,
   SogItem,
@@ -87,7 +89,7 @@ export class SyncService {
   private readonly statusLoads = new Map<string, Promise<void>>();
   private readonly statusWriteChains = new Map<string, Promise<boolean>>();
   private readonly lastStatusWriteAt = new Map<string, number>();
-  private readonly activeAccounts = new Set<string>();
+  private readonly activeAccounts = syncAccountLocks;
   private readonly activeTokens = new Map<string, string>();
   private readonly syncStatusSubject = new Subject<{
     accountId: string;
@@ -159,12 +161,16 @@ export class SyncService {
     await load;
   }
 
-  async getSyncStatus(accountId: string): Promise<Record<SyncJobName, SyncJobStatus>> {
+  async getSyncStatus(
+    accountId: string,
+  ): Promise<Record<SyncJobName, SyncJobStatus>> {
     await this.ensureSyncStatusLoaded(accountId);
     return this.getSyncStatusSnapshot(accountId);
   }
 
-  private getSyncStatusSnapshot(accountId: string): Record<SyncJobName, SyncJobStatus> {
+  private getSyncStatusSnapshot(
+    accountId: string,
+  ): Record<SyncJobName, SyncJobStatus> {
     const includeErrors =
       this.configService.get<string>('nodeEnv') === 'development';
     return Object.fromEntries(
@@ -178,7 +184,9 @@ export class SyncService {
     ) as Record<SyncJobName, SyncJobStatus>;
   }
 
-  watchSyncStatus(accountId: string): Observable<Record<SyncJobName, SyncJobStatus>> {
+  watchSyncStatus(
+    accountId: string,
+  ): Observable<Record<SyncJobName, SyncJobStatus>> {
     return this.syncStatusSubject.asObservable().pipe(
       filter((event) => event.accountId === accountId),
       map((event) => event.status),
@@ -260,7 +268,9 @@ export class SyncService {
       completedAt.toISOString(),
     );
     if (!saved) {
-      this.logger.error(`Sync ${job} completed but its state could not be persisted`);
+      this.logger.error(
+        `Sync ${job} completed but its state could not be persisted`,
+      );
     }
   }
 
@@ -336,6 +346,27 @@ export class SyncService {
         this.activeAccounts.delete(accountId);
         this.activeTokens.delete(accountId);
       }
+    });
+  }
+
+  /** Keep legacy status/SSE consumers informed while the unified runner owns work. */
+  async publishUnifiedStatus(
+    accountId: string,
+    job: SyncJobName,
+    state: 'running' | 'completed' | 'failed',
+    progress: string,
+    percent: number,
+  ) {
+    return runWithTenant(accountId, async () => {
+      await this.ensureSyncStatusLoaded(accountId);
+      return this.updateSyncStatus(
+        job,
+        state,
+        progress,
+        undefined,
+        percent,
+        state === 'completed' ? new Date().toISOString() : undefined,
+      );
     });
   }
 
@@ -507,14 +538,23 @@ export class SyncService {
       }> = [];
       const usageUpserts: Array<{ phoneNumber: string; usedMB: number }> = [];
 
-      // ── Bulk-fetch usage data (one call per 200 SIMs instead of 1 per SIM) ──
+      // quickSearch already contains usage in bytes. Only fetch missing/invalid values.
       const USAGE_BATCH_SIZE = 200;
       const usedDataMap = new Map<number, number>(); // msisdn → usedMB
-      for (let i = 0; i < allVinaSims.length; i += USAGE_BATCH_SIZE) {
-        const chunk = allVinaSims.slice(i, i + USAGE_BATCH_SIZE);
+      const simsWithoutUsage = allVinaSims.filter((sim) => {
+        const mb = bytesToMB(sim.usagedData);
+        if (mb === null) return true;
+        usedDataMap.set(Number(sim.msisdn), mb);
+        return false;
+      });
+      for (let i = 0; i < simsWithoutUsage.length; i += USAGE_BATCH_SIZE) {
+        const chunk = simsWithoutUsage.slice(i, i + USAGE_BATCH_SIZE);
         const msisdns = chunk.map((s) => s.msisdn);
+        const requestedMsisdns = new Set(msisdns.map(Number));
         const batchNum = Math.floor(i / USAGE_BATCH_SIZE) + 1;
-        const totalBatches = Math.ceil(allVinaSims.length / USAGE_BATCH_SIZE);
+        const totalBatches = Math.ceil(
+          simsWithoutUsage.length / USAGE_BATCH_SIZE,
+        );
         this.updateSyncStatus(
           'syncSims',
           'running',
@@ -535,16 +575,17 @@ export class SyncService {
               ),
           );
           for (const item of items) {
-            const mb = Math.round(Number(item.usedData ?? 0) / (1024 * 1024));
-            usedDataMap.set(Number(item.msisdn), mb);
+            const mb = bytesToMB(item.usedData);
+            if (mb !== null && requestedMsisdns.has(Number(item.msisdn))) {
+              usedDataMap.set(Number(item.msisdn), mb);
+            }
           }
           this.logger.debug(
             `get-data-used batch ${batchNum}: fetched ${items.length} records`,
           );
-        } catch (err) {
+        } catch {
           this.logger.warn(
-            `get-data-used batch ${batchNum} failed after retries — usage data will be 0 for this batch`,
-            err,
+            `get-data-used batch ${batchNum} failed after retries — previous usage will be preserved`,
           );
         }
         this.updateSyncStatus(
@@ -556,8 +597,9 @@ export class SyncService {
         );
       }
       this.logger.log(
-        `Fetched usage data for ${usedDataMap.size} SIMs in ${Math.ceil(allVinaSims.length / USAGE_BATCH_SIZE)} batch(es)`,
+        `Fetched usage data for ${usedDataMap.size}/${allVinaSims.length} SIMs; ${simsWithoutUsage.length} needed the fallback API`,
       );
+      let missingUsage = 0;
 
       for (const vSim of allVinaSims) {
         const {
@@ -574,7 +616,8 @@ export class SyncService {
         const msisdnStr = String(vSim.msisdn);
         const existing = simByPhone.get(msisdnStr);
 
-        const newUsedMB = usedDataMap.get(Number(vSim.msisdn)) ?? 0;
+        const newUsedMB = usedDataMap.get(Number(vSim.msisdn));
+        if (newUsedMB === undefined) missingUsage++;
 
         // Parse SOG (nhóm gói cước)
         // quickSearch sometimes returns sog=null — fall back to detail endpoint
@@ -594,7 +637,7 @@ export class SyncService {
         const sogMaster = sog ? sog.msisdn_chu_nhom?.toString() : null;
 
         const sharedData: Record<string, unknown> = {
-          usedMB: newUsedMB,
+          ...(newUsedMB === undefined ? {} : { usedMB: newUsedMB }),
           syncedAt: now,
           systemStatus: mapSimStatus(vSim.status),
           vinaphoneStatus: vSim.status,
@@ -622,7 +665,11 @@ export class SyncService {
 
         // Auto-transition: NEW → ACTIVE when usedMB first > 0
         const currentStatus = existing?.status ?? SimStatus.NEW;
-        if (currentStatus === SimStatus.NEW && newUsedMB > 0) {
+        if (
+          currentStatus === SimStatus.NEW &&
+          newUsedMB !== undefined &&
+          newUsedMB > 0
+        ) {
           sharedData['status'] = SimStatus.ACTIVE;
           sharedData['firstUsedAt'] = now;
           if (existing) {
@@ -647,7 +694,9 @@ export class SyncService {
               : null,
           },
         });
-        usageUpserts.push({ phoneNumber: msisdnStr, usedMB: newUsedMB });
+        if (newUsedMB !== undefined) {
+          usageUpserts.push({ phoneNumber: msisdnStr, usedMB: newUsedMB });
+        }
         processed++;
         if (processed % 100 === 0 || processed === allVinaSims.length) {
           this.updateSyncStatus(
@@ -802,7 +851,7 @@ export class SyncService {
       );
       await this.completeSync(
         'syncSims',
-        `Đồng bộ hoàn tất: ${processed}/${allVinaSims.length} SIM.`,
+        `Đồng bộ hoàn tất: ${processed}/${allVinaSims.length} SIM.${missingUsage ? ` ${missingUsage} SIM chưa tải được dung lượng; giữ dữ liệu cũ.` : ''}`,
       );
     } catch (err) {
       this.logger.error('Sync failed', (err as Error).stack);
@@ -817,11 +866,14 @@ export class SyncService {
    * This is meant to be triggered manually by the user (not via cron)
    * because the Vinaphone API has rate limits (~5000 calls/day).
    */
-  async syncMonthlyUsage(accountId: string): Promise<{
-    success: number;
-    failed: number;
-    total: number;
-  } | undefined> {
+  async syncMonthlyUsage(accountId: string): Promise<
+    | {
+        success: number;
+        failed: number;
+        total: number;
+      }
+    | undefined
+  > {
     return this.runInTenant(accountId, () => this.syncMonthlyUsageInTenant());
   }
 
@@ -988,9 +1040,7 @@ export class SyncService {
 
   // ─── Sync rating plans ─────────────────────────────────────────────────────
 
-  async syncRatingPlans(
-    accountId: string,
-  ): Promise<boolean | undefined> {
+  async syncRatingPlans(accountId: string): Promise<boolean | undefined> {
     return this.runInTenant(accountId, () => this.syncRatingPlansInTenant());
   }
 
@@ -1446,10 +1496,17 @@ export class SyncService {
       let batchHasSuccess = false;
       for (let j = 0; j < batch.length; j++) {
         const result = settled[j];
-        if (result.status === 'fulfilled' && result.value) {
-          const bytes = result.value.dataUseInMonth ?? 0;
+        const dataUsedMB =
+          result.status === 'fulfilled' && result.value
+            ? bytesToMB(result.value.dataUseInMonth)
+            : null;
+        if (
+          result.status === 'fulfilled' &&
+          result.value &&
+          dataUsedMB !== null
+        ) {
           results.set(String(batch[j]), {
-            dataUsedMB: Math.round(bytes / (1024 * 1024)),
+            dataUsedMB,
             totalData: result.value.limitDataUsage ?? null,
           });
           successCount++;
