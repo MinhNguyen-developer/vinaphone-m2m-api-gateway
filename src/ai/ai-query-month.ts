@@ -16,7 +16,7 @@ export function verifiedQueryMonth(
     spans.push({ start: match.index!, end: match.index! + match[0].length });
   };
   for (const match of text.matchAll(
-    /(?<![-\p{L}\p{N}])((?!0000)\d{4})-(0[1-9]|1[0-2])(?![-\p{L}\p{N}])/gu,
+    /(?<![-\p{L}\p{N}])(?:tháng\s*)?((?!0000)\d{4})-(0[1-9]|1[0-2])(?![-\p{L}\p{N}])/gu,
   ))
     record(match, `${match[1]}-${match[2]}`);
   for (const match of text.matchAll(
@@ -47,17 +47,37 @@ export function verifiedQueryMonth(
   // silently turn a range into just its fully parsed endpoint.
   for (const match of text.matchAll(/(?<![\p{L}\p{N}])tháng(?![\p{L}\p{N}])/gu))
     if (!covered(match.index, match.index + match[0].length)) return false;
-  for (const match of text.matchAll(
-    /(?:từ|đến|tới|so với|và|hoặc|[/,–—-])\s*(?:tháng\s*)?\d{1,2}(?!\d)/gu,
-  )) {
-    const digits = match[0].search(/\d/);
-    if (!covered(match.index + digits, match.index + match[0].length))
+  // Only a range/list immediately attached to a recognized month can supply
+  // an omitted month endpoint. Numbers in resource names or separate filters
+  // have no month authority (VN37-8, status 1-2, or 5..10 MB).
+  const independentUnit =
+    /^(?:[.,]\d+)?\s*(?:(?:đến|tới|[-–—])\s*\d+(?:[.,]\d+)?\s*)?(?:kb|mb|gb|tb|sim|thuê bao|trạng thái|status|%)(?![\p{L}\p{N}_])/u;
+  for (const span of spans) {
+    const suffix = text.slice(span.end);
+    const next =
+      /^\s*(?:đến|tới|so với|và|hoặc|[/,–—-])\s*(?:tháng\s*)?(0?[1-9]|1[0-2])(?!\d)/u.exec(
+        suffix,
+      );
+    if (next) {
+      const start = span.end + next[0].search(/\d/),
+        end = span.end + next[0].length;
+      if (
+        !covered(start, end) &&
+        !independentUnit.test(suffix.slice(next[0].length).trimStart())
+      )
+        return false;
+    }
+    const prefix = text.slice(0, span.start);
+    const previous =
+      /(?<![-./\p{L}\p{N}_])(0?[1-9]|1[0-2])\s*(?:đến|tới|so với|và|hoặc|[/,–—-])\s*(?:tháng\s*)?$/u.exec(
+        prefix,
+      );
+    if (
+      previous &&
+      !covered(previous.index, previous.index + previous[1].length)
+    )
       return false;
   }
-  for (const match of text.matchAll(
-    /(?<![\p{L}\p{N}])\d{1,2}(?=\s*(?:[,/–—-]|đến|tới|và)\s*(?:tháng\s*)?\d{1,2}(?!\d))/gu,
-  ))
-    if (!covered(match.index, match.index + match[0].length)) return false;
   return months.size === 1 && months.has(month);
 }
 
@@ -69,7 +89,7 @@ export function isMonthOnlyReply(value: string): boolean {
     .trim()
     .replace(/\s+/gu, ' ')
     .replace(/[.!?]$/, '');
-  return /^(?:(?!0000)\d{4}-(?:0[1-9]|1[0-2])|(?:0?[1-9]|1[0-2])\/(?!0000)\d{4}|tháng (?:0?[1-9]|1[0-2])\s*(?:năm\s*|\/\s*)(?!0000)\d{4}|tháng (?:này|hiện tại|trước|vừa rồi))$/u.test(
+  return /^(?:(?:tháng\s*)?(?!0000)\d{4}-(?:0[1-9]|1[0-2])|(?:0?[1-9]|1[0-2])\/(?!0000)\d{4}|tháng (?:0?[1-9]|1[0-2])\s*(?:năm\s*|\/\s*)(?!0000)\d{4}|tháng (?:này|hiện tại|trước|vừa rồi))$/u.test(
     text,
   );
 }

@@ -1,3 +1,4 @@
+import { isMonthOnlyReply } from './ai-query-month';
 import { deferred } from './ai-conversations.test-utils';
 import { randomUUID } from 'node:crypto';
 import { AIMessageChunk } from '@langchain/core/messages';
@@ -222,6 +223,16 @@ describe('query tools and terminal clarification', () => {
     ['Dung lượng 2026-11', '2026-11'],
     ['Dung lượng 11/2026', '2026-11'],
     ['Dung lượng tháng 11 năm 2026', '2026-11'],
+    ['Dung lượng tháng 11 năm 2026 nhóm VN37-8', '2026-11'],
+    ['Dung lượng tháng 11 năm 2026 từ 5 đến 10 MB', '2026-11'],
+    ['Dung lượng tháng 2026-11 nhóm VN38', '2026-11'],
+    ['Dung lượng tháng2026-11 nhóm VN38', '2026-11'],
+    ['Dung lượng tháng 11 năm 2026 và 5 MB', '2026-11'],
+    ['Dung lượng tháng 11 năm 2026 và 5 đến 10 MB', '2026-11'],
+    ['Dung lượng tháng 11 năm 2026 trạng thái 1-2', '2026-11'],
+    ['Dung lượng tháng 11 năm 2026 SIM 0912345678', '2026-11'],
+    ['Dung lượng tháng 11 năm 2026 và 8 SIM', '2026-11'],
+    ['Dung lượng tháng 11 năm 2026 ngày 2026-11-01', '2026-11'],
     ['Dung lượng tháng này', '2026-12'],
     ['Dung lượng tháng hiện tại', '2026-12'],
     ['Dung lượng tháng trước', '2026-11'],
@@ -453,3 +464,10 @@ describe('preflight deadlines', () => {
     },
   );
 });
+
+it.each(['tháng 2026-11', 'tháng 2026-11.', 'tháng2026-11'])(
+  'accepts ISO month-only continuation %s',
+  (text) => {
+    expect(isMonthOnlyReply(text)).toBe(true);
+  },
+);
