@@ -1,4 +1,4 @@
-import { ConflictException } from '@nestjs/common';
+import { BadRequestException, ConflictException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { Prisma } from '../generated/prisma';
 import { PrismaService } from '../prisma/prisma.service';
@@ -34,7 +34,7 @@ integration('AI query engine PostgreSQL', () => {
         (
           await service.execute(
             input,
-            { userText: 'VN37 VN38 EMPTY CODE X', bindings: [] },
+            { userText: 'VN3 VN37 VN38 EMPTY CODE X', bindings: [] },
             page,
           )
         ).result,
@@ -331,6 +331,42 @@ integration('AI query engine PostgreSQL', () => {
       ownerMonthlyUsedMB: 100,
     });
   });
+  it('rejects substituted existing resource keywords and counts resources in their actual units', async () => {
+    await expect(
+      tenant(() =>
+        service.execute(
+          { kind: 'search', resource: 'groups', query: 'VN38' },
+          { userText: 'Tìm nhóm VN37', bindings: [] },
+        ),
+      ),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    await expect(
+      tenant(() =>
+        service.execute(
+          { kind: 'search', resource: 'sim_codes', query: 'CODE X' },
+          { userText: 'Tìm mã CODE Y', bindings: [] },
+        ),
+      ),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    const groups = await query({
+      kind: 'statistics',
+      resource: 'groups',
+      metric: 'count',
+    });
+    const codes = await query({
+      kind: 'statistics',
+      resource: 'sim_codes',
+      metric: 'count',
+    });
+    expect(groups.rows[0].count).toBe(3);
+    expect(groups.columns.find((column) => column.key === 'count')?.label).toBe(
+      'Số nhóm nội bộ',
+    );
+    expect(codes.rows[0].count).toBe(1);
+    expect(codes.columns.find((column) => column.key === 'count')?.label).toBe(
+      'Số mã SIM',
+    );
+  });
   it('performs tenant-scoped resource substring search and freezes a selected query UUID', async () => {
     const found = await query({
       kind: 'search',
@@ -361,6 +397,9 @@ integration('AI query engine PostgreSQL', () => {
     );
     expect(resumed.result.rows.map((r) => r.id)).toEqual([groupB]);
     expect(resumed.stored.context.bindings).toEqual([binding]);
+    expect(
+      (await tenant(() => service.read(resumed.stored))).rows.map((r) => r.id),
+    ).toEqual([groupB]);
     await tenant(() =>
       db.group.update({ where: { id: groupB }, data: { name: 'RENAMED' } }),
     );

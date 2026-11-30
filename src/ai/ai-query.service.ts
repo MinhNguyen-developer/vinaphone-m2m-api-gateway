@@ -6,6 +6,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { getCurrentAccountId } from '../prisma/tenant-context';
 import {
   AiResourceResolverService,
+  hasLiteralEvidence,
   normalizeResourceName,
 } from './ai-resource-resolver.service';
 import {
@@ -171,7 +172,15 @@ function columns(input: AiQueryInput): AiColumn[] {
             'activatedAt',
             ...(input.month ? ['monthlyUsedMB', 'ownerMonthlyUsedMB'] : []),
           ];
-  return fields.map((key) => ({ key, label: labels[key] }));
+  return fields.map((key) => ({
+    key,
+    label:
+      key === 'count' && input.resource !== 'sims'
+        ? input.resource === 'groups'
+          ? 'Số nhóm nội bộ'
+          : 'Số mã SIM'
+        : labels[key],
+  }));
 }
 /** Raw JSON numbers must remain serializable and must not silently lose integer precision. */
 function safeResult(result: {
@@ -218,6 +227,15 @@ export class AiQueryService {
   ): Promise<{ stored: AiStoredQuery; result: AiQueryPage }> {
     const validated = parse(aiQuerySchema, input),
       lookup = parse(aiLookupContextSchema, context);
+    if (
+      validated.resource !== 'sims' &&
+      validated.query &&
+      !lookup.bindings.some((binding) => binding.slot === 'query') &&
+      !hasLiteralEvidence(lookup.userText, validated.query)
+    )
+      throw new BadRequestException(
+        'Tên tài nguyên không có trong yêu cầu hiện tại; hãy chọn rõ',
+      );
     parse(z.string().uuid(), id);
     if (
       !Number.isInteger(page) ||
