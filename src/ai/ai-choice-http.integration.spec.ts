@@ -11,11 +11,14 @@ import request from 'supertest';
 import { AuthModule } from '../auth/auth.module';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { TenantContextInterceptor } from '../auth/tenant-context.interceptor';
+import { Prisma } from '../generated/prisma';
+import { AiActionsService } from './ai-actions.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { runWithTenant } from '../prisma/tenant-context';
 import { AiImportsService } from './ai-imports.service';
 import { AiLimits } from './ai-limits';
 import { AiModule } from './ai.module';
+import { AiResourceResolverService } from './ai-resource-resolver.service';
 import { AiAgentService } from './ai-agent.service';
 import { AiConversationsService } from './ai-conversations.service';
 const integration = process.env.AI_TEST_DATABASE_URL ? describe : describe.skip;
@@ -590,6 +593,245 @@ integration('durable query and choice HTTP with disposable PostgreSQL', () => {
         candidateId: target,
       },
     }).expect(404);
+  });
+  it.each([false, true])(
+    'restores owned original query scope when the next user turn answers only the requested month (SSE=%s)',
+    async (stream) => {
+      const c = await tenant(() => conversations.create());
+      invoke.mockResolvedValueOnce(
+        tool('query_statistics', {
+          resource: 'sims',
+          metric: 'monthlyUsage',
+          filters: { groups: ['VN38'] },
+        }),
+      );
+      await post(
+        c.id,
+        { requestId: randomUUID(), content: 'Thống kê dung lượng nhóm VN38' },
+        stream,
+      ).expect(stream ? 200 : 201);
+      const first = (await get(c.id)).body.messages.find(
+        (m) => m.role === 'assistant',
+      );
+      expect(first.content).toContain('tháng');
+      invoke
+        .mockResolvedValueOnce(
+          tool('query_statistics', {
+            resource: 'sims',
+            metric: 'monthlyUsage',
+            month: '2026-11',
+            filters: { groups: ['VN38'] },
+          }),
+        )
+        .mockResolvedValue({ content: 'Kết quả' });
+      await post(
+        c.id,
+        { requestId: randomUUID(), content: '2026-11' },
+        stream,
+      ).expect(stream ? 200 : 201);
+      const final = (await get(c.id)).body.messages
+        .filter((m) => m.role === 'assistant')
+        .at(-1);
+      expect(final.queryResults).toHaveLength(1);
+      const saved = await tenant(() =>
+        db.aiMessage.findFirstOrThrow({ where: { id: final.id } }),
+      );
+      expect((saved.payload as any).queries[0]).toMatchObject({
+        input: { month: '2026-11', filters: { groups: ['VN38'] } },
+        context: { userText: 'Thống kê dung lượng nhóm VN38' },
+      });
+      expect(final.monthClarification).toBeUndefined();
+      expect(final.queryUserText).toBeUndefined();
+    },
+  );
+  it('does not inherit a pending month query scope for a freeform new request', async () => {
+    const c = await tenant(() => conversations.create());
+    invoke.mockResolvedValueOnce(
+      tool('query_statistics', {
+        resource: 'sims',
+        metric: 'monthlyUsage',
+        filters: { groups: ['VN38'] },
+      }),
+    );
+    await post(c.id, {
+      requestId: randomUUID(),
+      content: 'Thống kê dung lượng nhóm VN38',
+    }).expect(201);
+    invoke
+      .mockResolvedValueOnce(
+        tool('query_statistics', {
+          resource: 'sims',
+          metric: 'monthlyUsage',
+          month: '2026-11',
+          filters: { groups: ['VN38'] },
+        }),
+      )
+      .mockResolvedValue({ content: 'Hãy nêu rõ nhóm' });
+    await post(c.id, {
+      requestId: randomUUID(),
+      content: 'Tìm nhóm SRC2 tháng 11/2026',
+    }).expect(201);
+    const final = (await get(c.id)).body.messages
+      .filter((m) => m.role === 'assistant')
+      .at(-1);
+    expect(final.queryResults).toBeUndefined();
+  });
+  it('never grants write authority from the original request while answering only a month', async () => {
+    const c = await tenant(() => conversations.create());
+    invoke.mockResolvedValueOnce(
+      tool('query_statistics', {
+        resource: 'sims',
+        metric: 'monthlyUsage',
+        filters: { groups: ['VN38'] },
+      }),
+    );
+    await post(c.id, {
+      requestId: randomUUID(),
+      content: 'Thống kê dung lượng nhóm VN38',
+    }).expect(201);
+    invoke
+      .mockResolvedValueOnce(
+        tool('prepare_action', {
+          command: { operation: 'delete_group', target: 'VN38' },
+        }),
+      )
+      .mockResolvedValue({ content: 'Chỉ xem thống kê' });
+    await post(c.id, { requestId: randomUUID(), content: '2026-11' }).expect(
+      201,
+    );
+    expect((await get(c.id)).body.actions).toHaveLength(0);
+  });
+  it('does not restore query authority from an arbitrary no-tool assistant question', async () => {
+    const c = await tenant(() => conversations.create());
+    invoke.mockResolvedValueOnce({
+      content: 'Bạn muốn xem dung lượng tháng nào?',
+    });
+    await post(c.id, {
+      requestId: randomUUID(),
+      content: 'Thống kê dung lượng nhóm VN38',
+    }).expect(201);
+    invoke
+      .mockResolvedValueOnce(
+        tool('query_statistics', {
+          resource: 'sims',
+          metric: 'monthlyUsage',
+          month: '2026-11',
+          filters: { groups: ['VN38'] },
+        }),
+      )
+      .mockResolvedValue({ content: 'Hãy nêu rõ nhóm' });
+    await post(c.id, { requestId: randomUUID(), content: '2026-11' }).expect(
+      201,
+    );
+    expect(
+      (await get(c.id)).body.messages
+        .filter((m) => m.role === 'assistant')
+        .at(-1).queryResults,
+    ).toBeUndefined();
+  });
+  it('rejects a pending month reference to another account or conversation', async () => {
+    const c = await tenant(() => conversations.create());
+    invoke.mockResolvedValueOnce(
+      tool('query_statistics', {
+        resource: 'sims',
+        metric: 'monthlyUsage',
+        filters: { groups: ['VN38'] },
+      }),
+    );
+    await post(c.id, {
+      requestId: randomUUID(),
+      content: 'Thống kê dung lượng nhóm VN38',
+    }).expect(201);
+    const assistant = (await get(c.id)).body.messages.find(
+      (m) => m.role === 'assistant',
+    );
+    const foreign = await runWithTenant(other, async () => {
+      const conversation = await conversations.create();
+      return await db.aiMessage.create({
+        data: {
+          accountId: other,
+          conversationId: conversation.id,
+          requestId: randomUUID(),
+          role: 'user',
+          status: 'completed',
+          content: 'Thống kê nhóm VN38',
+        },
+      });
+    });
+    await tenant(() =>
+      db.aiMessage.update({
+        where: { id: assistant.id },
+        data: {
+          payload: {
+            monthClarification: { version: 1, sourceMessageId: foreign.id },
+          },
+        },
+      }),
+    );
+    invoke
+      .mockResolvedValueOnce(
+        tool('query_statistics', {
+          resource: 'sims',
+          metric: 'monthlyUsage',
+          month: '2026-11',
+          filters: { groups: ['VN38'] },
+        }),
+      )
+      .mockResolvedValue({ content: 'Hãy nêu rõ nhóm' });
+    await post(c.id, { requestId: randomUUID(), content: '2026-11' }).expect(
+      201,
+    );
+    expect(
+      (await get(c.id)).body.messages
+        .filter((m) => m.role === 'assistant')
+        .at(-1).queryResults,
+    ).toBeUndefined();
+  });
+  it('sets the local read timeout inside the serialized selection claim owner', async () => {
+    const { c, message } = await start({ resource: 'groups', query: 'VN37' });
+    let claim = true;
+    const probe = {
+      $transaction: (
+        work: (tx: Prisma.TransactionClient) => Promise<unknown>,
+      ) =>
+        db.$transaction(async (tx) => {
+          const result = await work(tx);
+          if (claim) {
+            expect(
+              await tx.$queryRaw`SELECT current_setting('statement_timeout') AS timeout`,
+            ).toEqual([{ timeout: '10s' }]);
+            claim = false;
+          }
+          return result;
+        }),
+    } as unknown as PrismaService;
+    const agent = new AiAgentService(
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+    );
+    jest.spyOn(agent, 'resume').mockResolvedValue({
+      content: 'Read timeout probe',
+      usage: { inputTokens: 0, outputTokens: 0 },
+    });
+    const service = new AiConversationsService(
+      probe,
+      {} as AiActionsService,
+      agent,
+      new AiLimits(),
+      undefined,
+      new AiResourceResolverService(db),
+    );
+    const result = await tenant(() =>
+      service.send(c.id, randomUUID(), 'X', undefined, undefined, {
+        sourceMessageId: message.id,
+        resolutionId: message.resolution.id,
+        candidateId: target,
+      }),
+    );
+    expect(result.status).toBe('completed');
+    expect(claim).toBe(false);
   });
   it('enforces the configured 100-per-minute result read guard', async () => {
     const { c, message } = await start({ resource: 'sims' }, 'Liệt kê SIM');

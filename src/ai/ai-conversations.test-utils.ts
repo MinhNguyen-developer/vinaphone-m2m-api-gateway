@@ -118,6 +118,7 @@ export function conversationStore() {
     aiMessage: delegate('messages'),
     aiAction: delegate('actions'),
     $queryRaw: jest.fn(async () => [{ id: 'account' }]),
+    $executeRaw: jest.fn().mockResolvedValue(0),
   };
   let chain = Promise.resolve();
   const prisma: any = {

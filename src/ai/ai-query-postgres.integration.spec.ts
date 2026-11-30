@@ -3,6 +3,10 @@ import { randomUUID } from 'node:crypto';
 import { Prisma } from '../generated/prisma';
 import { PrismaService } from '../prisma/prisma.service';
 import { runWithTenant } from '../prisma/tenant-context';
+import { AiDomainService } from './ai-domain.service';
+import { GroupsService } from '../groups/groups.service';
+import { SimCodesService } from '../sim-codes/sim-codes.service';
+import { SimsService } from '../sims/sims.service';
 import { AiQueryService } from './ai-query.service';
 import {
   AiResourceResolverService,
@@ -457,6 +461,97 @@ integration('AI query engine PostgreSQL', () => {
       id: [groupA, groupB].sort()[0],
       count: 15,
     });
+  });
+  it('bounds standalone resolver reads and choice checks without leaking session settings', async () => {
+    const settings = () =>
+      db.$queryRaw<
+        { timeout: string }[]
+      >`SELECT current_setting('statement_timeout') AS timeout`;
+    const before = await settings();
+    const probe = {
+      $queryRaw: async (sql: Prisma.Sql) => {
+        expect(await settings()).toEqual([{ timeout: '10s' }]);
+        return await db.$queryRaw(sql);
+      },
+      $transaction: (
+        work: (tx: Prisma.TransactionClient) => Promise<unknown>,
+        options: {
+          isolationLevel?: Prisma.TransactionIsolationLevel;
+          timeout?: number;
+          maxWait?: number;
+        },
+      ) =>
+        db.$transaction(async (tx) => {
+          const result = await work(tx);
+          expect(
+            await tx.$queryRaw`SELECT current_setting('transaction_isolation') AS isolation, current_setting('statement_timeout') AS timeout`,
+          ).toEqual([{ isolation: 'repeatable read', timeout: '10s' }]);
+          return result;
+        }, options),
+    } as unknown as PrismaService;
+    const bounded = new AiResourceResolverService(probe);
+    await tenant(() =>
+      bounded.resolve('groups', 'VN37', 'target', {
+        userText: 'VN37',
+        bindings: [],
+      }),
+    );
+    await tenant(() =>
+      bounded.verifyChoice(
+        {
+          id: randomUUID(),
+          resource: 'groups',
+          requested: 'VN3',
+          slot: 'target',
+          candidates: [{ id: groupA, label: 'VN37', simCount: 15 }],
+          notices: [],
+          status: 'pending',
+        },
+        groupA,
+      ),
+    );
+    expect(await settings()).toEqual(before);
+  });
+  it('sets the server read timeout in the domain owner transaction', async () => {
+    const probe = {
+      $transaction: (
+        work: (tx: Prisma.TransactionClient) => Promise<unknown>,
+        options: {
+          isolationLevel?: Prisma.TransactionIsolationLevel;
+          timeout?: number;
+          maxWait?: number;
+        },
+      ) =>
+        db.$transaction(async (tx) => {
+          const result = await work(tx);
+          expect(
+            await tx.$queryRaw`SELECT current_setting('statement_timeout') AS timeout`,
+          ).toEqual([{ timeout: '10s' }]);
+          return result;
+        }, options),
+    } as unknown as PrismaService;
+    const domain = new AiDomainService(
+      probe,
+      new GroupsService(db),
+      new SimCodesService(db),
+      new SimsService(db),
+      resolver,
+    );
+    const result = await tenant(() =>
+      domain.prepare(
+        {
+          operation: 'update_group',
+          target: 'VN37',
+          description: 'Read timeout probe',
+        },
+        {
+          conversationId: randomUUID(),
+          userText: 'Sửa mô tả VN37',
+          bindings: [],
+        },
+      ),
+    );
+    expect(result.command.targetId).toBe(groupA);
   });
   it('uses repeatable read and sets the local statement timeout', async () => {
     // Observe actual transaction settings without issuing a deliberately slow query.

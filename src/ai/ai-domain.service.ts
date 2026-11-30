@@ -108,6 +108,31 @@ function normalizedIdentifier(value: string) {
   return value.trim().replace(/[\s().-]/g, '');
 }
 
+/** Keep numeric formatting inside the token; whitespace splits only whole long identifiers. */
+function numericEvidenceTokens(userText: string): string[] {
+  const tokens: string[] = [];
+  // Scan maximal spans first; a boundary assertion inside a greedy regex could
+  // backtrack past a malformed suffix and accidentally authorize its prefix.
+  for (const match of userText.matchAll(/\+?\d[\d().\t\p{Zs}-]*/gu)) {
+    const before = userText[match.index! - 1] ?? '',
+      after = userText[match.index! + match[0].length] ?? '';
+    if (
+      /[\p{L}\p{N}_]/u.test(before) ||
+      (/[\p{L}\p{N}_]/u.test(after) && !/\s$/u.test(match[0]))
+    )
+      continue;
+    const span = match[0].trim(),
+      parts = span.split(/[^\S\r\n]+/u).map(normalizedIdentifier);
+    // Short digit groups are formatting, not independent identifier boundaries.
+    tokens.push(
+      ...(parts.length > 1 && parts.every((part) => /^\+?\d{10,16}$/.test(part))
+        ? parts
+        : [normalizedIdentifier(span)]),
+    );
+  }
+  return tokens;
+}
+
 @Injectable()
 export class AiDomainService {
   constructor(
@@ -140,17 +165,13 @@ export class AiDomainService {
               command.scope.type === 'identifiers'
             ? command.scope.identifiers
             : undefined;
-      const tokens =
-        context.userText.match(
-          /(?<![\p{L}\p{N}_])\+?\d(?:[\d(). -]*\d)?(?![\p{L}\p{N}_])/gu,
-        ) ?? [];
+      const tokens = numericEvidenceTokens(context.userText);
       for (const identifier of identifiers ?? []) {
         const normalized = normalizedIdentifier(identifier);
         if (
-          !hasLiteralEvidence(context.userText, identifier) &&
-          !tokens.some((token) =>
-            phoneForms(normalizedIdentifier(token)).includes(normalized),
-          )
+          /^\+?\d+$/.test(normalized)
+            ? !tokens.some((token) => phoneForms(token).includes(normalized))
+            : !hasLiteralEvidence(context.userText, identifier)
         )
           throw new BadRequestException(
             'Định danh đầy đủ không có trong yêu cầu hiện tại; hãy nhập rõ từng SIM hoặc chọn nhóm/danh sách',
@@ -159,6 +180,8 @@ export class AiDomainService {
     }
     return this.prisma.$transaction(
       async (db) => {
+        if (context?.userText !== undefined)
+          await db.$executeRaw`SET LOCAL statement_timeout = '10s'`;
         const resolved: ResolvedAiCommand = {
           operation: command.operation,
           simIds: [],
@@ -300,7 +323,11 @@ export class AiDomainService {
         resolved.simIds.sort();
         return this.build(resolved, db, false);
       },
-      { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
+      {
+        isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead,
+        timeout: 10000,
+        maxWait: 2000,
+      },
     );
   }
 

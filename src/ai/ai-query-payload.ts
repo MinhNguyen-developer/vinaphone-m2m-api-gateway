@@ -8,6 +8,10 @@ import {
   aiStoredQuerySchema,
 } from './ai-query.schema';
 import type { AiResolutionView, AiStoredResolution } from './ai-query.types';
+export const aiMonthClarificationSchema = z.strictObject({
+  version: z.literal(1),
+  sourceMessageId: z.string().uuid(),
+});
 const resolutionSchema = aiResolutionViewSchema
   .safeExtend({
     version: z.literal(1),

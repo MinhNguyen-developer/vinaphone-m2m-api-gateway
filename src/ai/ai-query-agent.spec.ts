@@ -1,3 +1,4 @@
+import { deferred } from './ai-conversations.test-utils';
 import { randomUUID } from 'node:crypto';
 import { AIMessageChunk } from '@langchain/core/messages';
 import { AiAgentService } from './ai-agent.service';
@@ -181,6 +182,11 @@ describe('query tools and terminal clarification', () => {
   });
   it.each([
     ['Thống kê dung lượng', '2026-11'],
+    ['Dung lượng từ tháng 10 đến tháng 11 năm 2026', '2026-11'],
+    ['Dung lượng tháng 11/2026 và tháng 12', '2026-11'],
+    ['Dung lượng tháng 11/2026 đến 12', '2026-11'],
+    ['Dung lượng 2026-11/12', '2026-11'],
+    ['Dung lượng 11,12/2026', '2026-12'],
     ['Dung lượng tháng 11 năm 2026', '2026-12'],
     ['Dung lượng tháng 11', '2026-11'],
     ['Dung lượng 2026-11 và 2026-12', '2026-11'],
@@ -320,6 +326,7 @@ describe('query tools and terminal clarification', () => {
       const f = setup(),
         db: any = {
           $transaction: async (work) => work(db),
+          $executeRaw: jest.fn().mockResolvedValue(0),
           $queryRaw: jest.fn(),
         };
       const resolver = new AiResourceResolverService(db);
@@ -337,6 +344,112 @@ describe('query tools and terminal clarification', () => {
       );
       expect(result.prepared).toBeUndefined();
       expect(db.$queryRaw).not.toHaveBeenCalled();
+    },
+  );
+});
+
+it.each(['VN37-8', 'VN37.8'])(
+  'does not prepare a punctuation-truncated catalog name from %s',
+  async (rawName) => {
+    const f = setup(),
+      db: any = {
+        $executeRaw: jest.fn().mockResolvedValue(0),
+        $transaction: async (work) => work(db),
+        $queryRaw: jest
+          .fn()
+          .mockResolvedValue([
+            { id: randomUUID(), label: 'VN37', simCount: 1 },
+          ]),
+        group: { findUnique: jest.fn() },
+      };
+    const resolver = new AiResourceResolverService(db);
+    Object.assign(f.service, {
+      domain: new AiDomainService(
+        db,
+        {} as never,
+        {} as never,
+        {} as never,
+        resolver,
+      ),
+    });
+    f.invoke
+      .mockResolvedValueOnce(
+        tool('prepare_action', {
+          command: { operation: 'delete_group', target: 'VN37' },
+        }),
+      )
+      .mockResolvedValue({ content: 'Hãy nhập đúng tên nhóm' });
+    const result = await runWithTenant(randomUUID(), () =>
+      f.service.run([], { ...context, userText: `Xóa ${rawName}` }),
+    );
+    expect(result.prepared).toBeUndefined();
+    expect(db.$queryRaw).not.toHaveBeenCalled();
+  },
+);
+
+describe('preflight deadlines', () => {
+  it.each(['run', 'resume'])(
+    'stops %s after its turn deadline and schedules no more lookups',
+    async (mode) => {
+      jest.useFakeTimers();
+      const f = setup(),
+        first = deferred<any>(),
+        started = deferred<void>();
+      const binding = {
+        resource: 'groups',
+        requested: 'A',
+        slot: 'filters.groups.0',
+        id: randomUUID(),
+        label: 'A',
+      };
+      const resolver = {
+        resolve: jest.fn(async () => {
+          started.resolve();
+          return await first.promise;
+        }),
+      };
+      Object.assign(f.service, { resolver });
+      const input = {
+        kind: 'search',
+        resource: 'sims',
+        filters: { groups: ['A', 'B'] },
+      };
+      f.invoke
+        .mockResolvedValueOnce(
+          tool('search_resources', {
+            resource: 'sims',
+            filters: { groups: ['A', 'B'] },
+          }),
+        )
+        .mockResolvedValue({ content: 'Kết quả' });
+      let failed: unknown;
+      const pending = (
+        mode === 'run'
+          ? f.service.run([], { ...context, userText: 'Nhóm A và B' })
+          : f.service.resume(
+              {
+                intent: { type: 'query', input },
+                context: { userText: 'Nhóm A và B', bindings: [] },
+              },
+              { ...context, userText: 'Nhóm A và B' },
+            )
+      ).catch((error) => {
+        failed = error;
+      });
+      try {
+        await started.promise;
+        await jest.advanceTimersByTimeAsync(45000);
+        expect(failed).toMatchObject({ status: 502 });
+        first.resolve(binding);
+        await jest.advanceTimersByTimeAsync(0);
+        expect(resolver.resolve).toHaveBeenCalledTimes(1);
+        expect(f.query.execute).not.toHaveBeenCalled();
+      } finally {
+        first.resolve(binding);
+        await pending;
+        await jest.advanceTimersByTimeAsync(0);
+        jest.useRealTimers();
+      }
     },
   );
 });

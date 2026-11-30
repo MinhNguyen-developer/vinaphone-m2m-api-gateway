@@ -18,10 +18,69 @@ describe('AI exact and suggested resource resolution', () => {
       raw,
       resolver: new AiResourceResolverService({
         $queryRaw: raw,
+        $transaction: async (work: (db: unknown) => Promise<unknown>) =>
+          await work({
+            $queryRaw: raw,
+            $executeRaw: jest.fn().mockResolvedValue(0),
+          }),
       } as unknown as PrismaService),
     };
   };
   const tenant = <T>(fn: () => T) => runWithTenant(tenantId, fn);
+  it.each(['resolve', 'verifyChoice'] as const)(
+    'bounds default %s reads in a local repeatable-read transaction',
+    async (method) => {
+      let bounded = false;
+      const raw = jest.fn(() => {
+        expect(bounded).toBe(true);
+        return Promise.resolve([row]);
+      });
+      const executeRaw = jest.fn((strings: TemplateStringsArray) => {
+        expect(strings[0]).toBe("SET LOCAL statement_timeout = '10s'");
+        bounded = true;
+        return Promise.resolve(0);
+      });
+      const tx = { $queryRaw: raw, $executeRaw: executeRaw };
+      const transaction = jest.fn(
+        async (work: (db: typeof tx) => Promise<unknown>, options: unknown) => {
+          void options;
+          try {
+            return await work(tx);
+          } finally {
+            bounded = false;
+          }
+        },
+      );
+      const resolver = new AiResourceResolverService({
+        $queryRaw: raw,
+        $transaction: transaction,
+      } as unknown as PrismaService);
+      const view = {
+        id: randomUUID(),
+        resource: 'groups' as const,
+        requested: 'VN37',
+        slot: 'target',
+        candidates: [row],
+        notices: [],
+        status: 'pending' as const,
+      };
+      const result = await tenant(() =>
+        method === 'resolve'
+          ? resolver.resolve('groups', 'VN37', 'target', {
+              userText: 'VN37',
+              bindings: [],
+            })
+          : resolver.verifyChoice(view, id),
+      );
+      expect(result.id).toBe(id);
+      expect(transaction.mock.calls[0][1]).toEqual({
+        isolationLevel: 'RepeatableRead',
+        timeout: 10000,
+        maxWait: 2000,
+      });
+      expect(bounded).toBe(false);
+    },
+  );
   it('prefers an exact name and retains its original label', async () => {
     const { resolver } = make([{ ...row, label: 'VN37' }]);
     await expect(
@@ -38,6 +97,48 @@ describe('AI exact and suggested resource resolution', () => {
       id,
       label: 'VN37',
     });
+  });
+  it.each(['groups', 'sim_codes'] as const)(
+    'rejects punctuation-truncated %s names',
+    async (resource) => {
+      for (const userText of ['Xóa VN37-8', 'Xóa VN37.8', 'Xóa X-VN37']) {
+        const { resolver, raw } = make([{ ...row, label: 'VN37' }]);
+        await expect(
+          tenant(() =>
+            resolver.resolve(resource, 'VN37', 'target', {
+              userText,
+              bindings: [],
+            }),
+          ),
+        ).rejects.toBeInstanceOf(BadRequestException);
+        expect(raw).not.toHaveBeenCalled();
+      }
+    },
+  );
+  it.each(['Xóa VN37.', 'Xóa "VN37"!', 'Xóa (VN37), rồi báo lại'])(
+    'keeps sentence punctuation and quoted names in %s',
+    async (userText) => {
+      const { resolver } = make([{ ...row, label: 'VN37' }]);
+      expect(
+        await tenant(() =>
+          resolver.resolve('groups', 'VN37', 'target', {
+            userText,
+            bindings: [],
+          }),
+        ),
+      ).toMatchObject({ label: 'VN37' });
+    },
+  );
+  it('keeps a full hyphenated resource name', async () => {
+    const { resolver } = make([{ ...row, label: 'VN37-8' }]);
+    expect(
+      await tenant(() =>
+        resolver.resolve('groups', 'VN37-8', 'target', {
+          userText: 'Xóa "VN37-8".',
+          bindings: [],
+        }),
+      ),
+    ).toMatchObject({ label: 'VN37-8' });
   });
   it('requires selection even for a sole near match', async () => {
     const { resolver } = make([], [{ total: 1 }], [row]);

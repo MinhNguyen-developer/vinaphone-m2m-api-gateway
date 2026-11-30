@@ -10,26 +10,66 @@ export function verifiedQueryMonth(
     .toLocaleLowerCase('vi')
     .replace(/\s+/gu, ' ');
   const months = new Set<string>();
+  const spans: { start: number; end: number }[] = [];
+  const record = (match: RegExpMatchArray, value: string) => {
+    months.add(value);
+    spans.push({ start: match.index!, end: match.index! + match[0].length });
+  };
   for (const match of text.matchAll(
     /(?<![-\p{L}\p{N}])((?!0000)\d{4})-(0[1-9]|1[0-2])(?![-\p{L}\p{N}])/gu,
   ))
-    months.add(`${match[1]}-${match[2]}`);
+    record(match, `${match[1]}-${match[2]}`);
   for (const match of text.matchAll(
     /(?<![\p{L}\p{N}/])(0?[1-9]|1[0-2])\/((?!0000)\d{4})(?![\p{L}\p{N}/])/gu,
   ))
-    months.add(`${match[2]}-${match[1].padStart(2, '0')}`);
+    record(match, `${match[2]}-${match[1].padStart(2, '0')}`);
   for (const match of text.matchAll(
     /(?<![\p{L}\p{N}])tháng\s+(0?[1-9]|1[0-2])\s*(?:năm\s*|\/\s*)((?!0000)\d{4})(?![\p{L}\p{N}])/gu,
   ))
-    months.add(`${match[2]}-${match[1].padStart(2, '0')}`);
+    record(match, `${match[2]}-${match[1].padStart(2, '0')}`);
   const vietnam = new Date(now.getTime() + 7 * 3600000);
-  if (/(?<![\p{L}\p{N}])tháng (?:này|hiện tại)(?![\p{L}\p{N}])/u.test(text))
-    months.add(vietnam.toISOString().slice(0, 7));
-  if (/(?<![\p{L}\p{N}])tháng (?:trước|vừa rồi)(?![\p{L}\p{N}])/u.test(text))
-    months.add(
-      new Date(Date.UTC(vietnam.getUTCFullYear(), vietnam.getUTCMonth() - 1, 1))
-        .toISOString()
-        .slice(0, 7),
-    );
+  for (const match of text.matchAll(
+    /(?<![\p{L}\p{N}])tháng (này|hiện tại|trước|vừa rồi)(?![\p{L}\p{N}])/gu,
+  )) {
+    const value =
+      match[1] === 'này' || match[1] === 'hiện tại'
+        ? vietnam.toISOString().slice(0, 7)
+        : new Date(
+            Date.UTC(vietnam.getUTCFullYear(), vietnam.getUTCMonth() - 1, 1),
+          )
+            .toISOString()
+            .slice(0, 7);
+    record(match, value);
+  }
+  const covered = (start: number, end: number) =>
+    spans.some((span) => span.start <= start && span.end >= end);
+  // Count unresolved mentions as ambiguity too: a shared/omitted year must not
+  // silently turn a range into just its fully parsed endpoint.
+  for (const match of text.matchAll(/(?<![\p{L}\p{N}])tháng(?![\p{L}\p{N}])/gu))
+    if (!covered(match.index, match.index + match[0].length)) return false;
+  for (const match of text.matchAll(
+    /(?:từ|đến|tới|so với|và|hoặc|[/,–—-])\s*(?:tháng\s*)?\d{1,2}(?!\d)/gu,
+  )) {
+    const digits = match[0].search(/\d/);
+    if (!covered(match.index + digits, match.index + match[0].length))
+      return false;
+  }
+  for (const match of text.matchAll(
+    /(?<![\p{L}\p{N}])\d{1,2}(?=\s*(?:[,/–—-]|đến|tới|và)\s*(?:tháng\s*)?\d{1,2}(?!\d))/gu,
+  ))
+    if (!covered(match.index, match.index + match[0].length)) return false;
   return months.size === 1 && months.has(month);
+}
+
+/** A freeform/new request must never inherit an earlier query's evidence. */
+export function isMonthOnlyReply(value: string): boolean {
+  const text = value
+    .normalize('NFC')
+    .toLocaleLowerCase('vi')
+    .trim()
+    .replace(/\s+/gu, ' ')
+    .replace(/[.!?]$/, '');
+  return /^(?:(?!0000)\d{4}-(?:0[1-9]|1[0-2])|(?:0?[1-9]|1[0-2])\/(?!0000)\d{4}|tháng (?:0?[1-9]|1[0-2])\s*(?:năm\s*|\/\s*)(?!0000)\d{4}|tháng (?:này|hiện tại|trước|vừa rồi))$/u.test(
+    text,
+  );
 }

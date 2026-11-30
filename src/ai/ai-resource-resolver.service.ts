@@ -35,10 +35,13 @@ export function hasLiteralEvidence(userText: string, target: string): boolean {
     name = normalizeResourceName(target);
   let at = source.indexOf(name);
   while (name && at >= 0) {
-    const before = Array.from(source.slice(0, at)).pop() ?? '';
-    const after = Array.from(source.slice(at + name.length))[0] ?? '';
-    if (!/[\p{L}\p{N}_]/u.test(before) && !/[\p{L}\p{N}_]/u.test(after))
-      return true;
+    const before = source.slice(0, at),
+      after = source.slice(at + name.length);
+    // A connector between name characters is part of the name, unlike trailing
+    // sentence punctuation or quotes. Never authorize VN37 from VN37-8 / VN37.8.
+    const joinedBefore = /[\p{L}\p{N}_][._/+@:#-]*$/u.test(before);
+    const joinedAfter = /^[._/+@:#-]*[\p{L}\p{N}_]/u.test(after);
+    if (!joinedBefore && !joinedAfter) return true;
     at = source.indexOf(name, at + 1);
   }
   return false;
@@ -84,7 +87,7 @@ export class AiResourceResolverService {
     target: string,
     slot: string,
     context: AiLookupContext,
-    db: AiQueryDatabase = this.prisma,
+    db?: AiQueryDatabase,
   ): Promise<AiTargetBinding> {
     const parsed = aiLookupContextSchema.safeParse(context);
     if (
@@ -97,6 +100,14 @@ export class AiResourceResolverService {
     )
       throw new BadRequestException('Ngữ cảnh tài nguyên không hợp lệ');
     const binding = parsed.data.bindings.find((b) => b.slot === slot);
+    if (!binding && !hasLiteralEvidence(context.userText, target))
+      throw new BadRequestException(
+        'Tên tài nguyên không có trong yêu cầu hiện tại; hãy chọn rõ',
+      );
+    if (!db)
+      return this.readTransaction((tx) =>
+        this.resolve(resource, target, slot, context, tx),
+      );
     if (binding) {
       if (binding.resource !== resource || binding.requested !== target)
         throw new ConflictException('Phạm vi đã chọn không còn khớp');
@@ -107,10 +118,6 @@ export class AiResourceResolverService {
         );
       return { ...binding };
     }
-    if (!hasLiteralEvidence(context.userText, target))
-      throw new BadRequestException(
-        'Tên tài nguyên không có trong yêu cầu hiện tại; hãy chọn rõ',
-      );
     const account = getCurrentAccountId(),
       sql = resourceSql(resource, account);
     const exact = await db.$queryRaw<Candidate[]>(
@@ -176,7 +183,7 @@ export class AiResourceResolverService {
   async verifyChoice(
     view: AiResolutionView,
     candidateId: string,
-    db: AiQueryDatabase = this.prisma,
+    db?: AiQueryDatabase,
   ): Promise<AiTargetBinding> {
     const parsed = aiResolutionViewSchema.safeParse(view);
     if (!parsed.success) throw new BadRequestException('Lựa chọn không hợp lệ');
@@ -186,6 +193,10 @@ export class AiResourceResolverService {
       (view.status === 'selected' && view.selectedId !== candidateId)
     )
       throw new BadRequestException('Ứng viên không thuộc lựa chọn');
+    if (!db)
+      return this.readTransaction((tx) =>
+        this.verifyChoice(view, candidateId, tx),
+      );
     const current = await this.byId(view.resource, candidateId, db);
     if (!current || current.label !== candidate.label)
       throw new ConflictException(
@@ -198,6 +209,22 @@ export class AiResourceResolverService {
       id: candidate.id,
       label: candidate.label,
     };
+  }
+  /** Explicit clients are bounded by their owner; standalone reads own this local transaction. */
+  private readTransaction<T>(
+    work: (db: AiQueryDatabase) => Promise<T>,
+  ): Promise<T> {
+    return this.prisma.$transaction(
+      async (tx) => {
+        await tx.$executeRaw`SET LOCAL statement_timeout = '10s'`;
+        return work(tx);
+      },
+      {
+        isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead,
+        timeout: 10000,
+        maxWait: 2000,
+      },
+    );
   }
   private async byId(
     resource: AiNamedResource,

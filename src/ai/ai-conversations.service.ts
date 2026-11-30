@@ -16,7 +16,12 @@ import { AiAgentService } from './ai-agent.service';
 import type { AiAgentResult } from './ai-agent.service';
 import { AiQueryService } from './ai-query.service';
 import { AiResourceResolverService } from './ai-resource-resolver.service';
-import { readQueryPayload, publicResolution } from './ai-query-payload';
+import { isMonthOnlyReply } from './ai-query-month';
+import {
+  readQueryPayload,
+  publicResolution,
+  aiMonthClarificationSchema,
+} from './ai-query-payload';
 import type { AiResourceSelection, AiStoredResolution } from './ai-query.types';
 import { AiLimits } from './ai-limits';
 import type { AiColumn, AiMessageView } from './ai.types';
@@ -139,6 +144,7 @@ export class AiConversationsService {
     // Account row locking serializes claims across all conversations and gateway processes.
     // It is released before acquiring a process slot or contacting the provider.
     const claim = await this.prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SET LOCAL statement_timeout = '10s'`;
       await tx.$queryRaw`SELECT id FROM accounts WHERE id = ${accountId}::uuid FOR UPDATE`;
       const conversation = await lockConversation(tx, accountId, id);
       if (conversation.archivedAt)
@@ -213,6 +219,9 @@ export class AiConversationsService {
         : null;
       if (importId && !selectedImport)
         throw new NotFoundException('Danh sách nhập không thuộc hội thoại');
+      const monthReply = !selection
+        ? await this.monthReplyContext(tx, accountId, id, content)
+        : {};
       const firstMessage = await tx.aiMessage.findFirst({
         where: { accountId, conversationId: id, role: 'user' },
       });
@@ -269,6 +278,7 @@ export class AiConversationsService {
           conversationId: id,
           userText: choice?.resolution.context.userText ?? content,
           bindings: choice?.resolution.context.bindings ?? [],
+          ...monthReply,
           ...(selectedImport
             ? {
                 importId: selectedImport.id,
@@ -371,6 +381,38 @@ export class AiConversationsService {
     if (!this.queries)
       throw new NotFoundException('Không tìm thấy dịch vụ truy vấn');
     return this.queries.read(stored, page, pageSize);
+  }
+
+  private async monthReplyContext(
+    tx: Prisma.TransactionClient,
+    accountId: string,
+    conversationId: string,
+    content: string,
+  ) {
+    if (!isMonthOnlyReply(content)) return {};
+    const previous = await tx.aiMessage.findFirst({
+      where: { accountId, conversationId, role: { in: ['user', 'assistant'] } },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+    });
+    if (previous?.role !== 'assistant' || previous.status !== 'completed')
+      return {};
+    const pending = aiMonthClarificationSchema.safeParse(
+      (previous.payload as { monthClarification?: unknown } | null)
+        ?.monthClarification,
+    );
+    if (!pending.success) return {};
+    const origin = await tx.aiMessage.findFirst({
+      where: {
+        id: pending.data.sourceMessageId,
+        accountId,
+        conversationId,
+        role: 'user',
+        status: 'completed',
+      },
+    });
+    return origin
+      ? { queryUserText: origin.content, monthSourceMessageId: origin.id }
+      : {};
   }
 
   private async claimSelection(
@@ -696,6 +738,28 @@ export class AiConversationsService {
         },
         data: { status: 'completed' },
       });
+      let monthClarification:
+        | { version: 1; sourceMessageId: string }
+        | undefined;
+      if (result.monthClarification) {
+        const origin = await tx.aiMessage.findFirst({
+          where: {
+            id: result.monthClarification.sourceMessageId ?? sourceMessageId,
+            accountId,
+            conversationId: id,
+            role: 'user',
+            status: 'completed',
+          },
+        });
+        if (!origin)
+          throw new ConflictException(
+            'Yêu cầu gốc để chọn tháng không còn khả dụng',
+          );
+        monthClarification = aiMonthClarificationSchema.parse({
+          version: 1,
+          sourceMessageId: origin.id,
+        });
+      }
       await tx.aiMessage.create({
         data: {
           accountId,
@@ -706,6 +770,7 @@ export class AiConversationsService {
           content: result.content.slice(0, 6000),
           payload: asJson({
             ...(!action ? reads : {}),
+            ...(monthClarification ? { monthClarification } : {}),
             ...(action ? { actionId: action.id } : {}),
             ...(result.exportColumns
               ? { exportColumns: result.exportColumns }

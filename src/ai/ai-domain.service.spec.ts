@@ -112,6 +112,7 @@ function fixture() {
       }),
     };
   }
+  db.$executeRaw = jest.fn().mockResolvedValue(0);
   db.$transaction = jest.fn(async (work: any) => work(db));
   const prisma = db as PrismaService;
   const service = new AiDomainService(
@@ -667,6 +668,57 @@ describe('explicit phone normalization evidence', () => {
         ),
       );
       expect(prepared.command.simIds).toEqual([S1]);
+    },
+  );
+});
+
+describe('complete numeric token provenance regressions', () => {
+  it.each([
+    ['Khóa 0912345678-9', '0912345678'],
+    ['Khóa 0912345678 9', '0912345678'],
+    ['Khóa 0912345678.9', '0912345678'],
+    ['Khóa 0912345678-9X', '0912345678'],
+    ['Khóa 00123456789012-3', '00123456789012'],
+    ['Khóa 1234567890-1', '1234567890'],
+  ])(
+    'rejects a formatted numeric prefix in %s before DB access',
+    async (userText, identifier) => {
+      const f = fixture();
+      await expect(
+        f.inTenant(() =>
+          f.service.prepare(
+            {
+              operation: 'set_sim_status',
+              status: 5,
+              identifiers: [identifier],
+            },
+            { conversationId: G, userText, bindings: [] },
+          ),
+        ),
+      ).rejects.toMatchObject({ status: 400 });
+      expect(f.db.$transaction).not.toHaveBeenCalled();
+    },
+  );
+  it.each([', ', '\n', ' '])(
+    'preserves two complete explicit identifiers separated by %j',
+    async (separator) => {
+      const f = fixture();
+      f.tables.sim.push(baseSim(S2));
+      const result = await f.inTenant(() =>
+        f.service.prepare(
+          {
+            operation: 'set_sim_status',
+            status: 5,
+            identifiers: ['0912345678', '0912345679'],
+          },
+          {
+            conversationId: G,
+            userText: `Khóa 0912345678${separator}0912345679`,
+            bindings: [],
+          },
+        ),
+      );
+      expect(result.command.simIds).toEqual([S1, S2]);
     },
   );
 });

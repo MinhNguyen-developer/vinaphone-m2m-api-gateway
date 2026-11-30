@@ -91,6 +91,9 @@ export type AiSelection =
   | { type: 'group'; target: string }
   | { type: 'import'; importId: string };
 export interface AiTurnContext {
+  /** Server-only continuation evidence; never used to authorize a command. */
+  queryUserText?: string;
+  monthSourceMessageId?: string;
   userText?: string;
   bindings?: AiTargetBinding[];
   conversationId: string;

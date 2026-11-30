@@ -20,6 +20,8 @@ describe('OpenAI request compatibility', () => {
         const stats=body.tools.find(t=>t.name==='query_statistics');
         assert(search && stats);
         assert(search.parameters.properties.filters && search.parameters.properties.page && search.parameters.properties.pageSize && search.parameters.properties.sort && search.parameters.properties.top);
+        assert(!(stats.parameters.required||[]).includes('month'));
+        assert(stats.description.includes('Khi thiếu tháng vẫn gọi tool'));
         assert(stats.parameters.properties.month && stats.parameters.properties.metric && stats.parameters.properties.groupBy && stats.parameters.properties.anyOf);
         assert(!body.tools.some(t=>/confirm|execute|select/i.test(t.name)));
         assert(!search.parameters.properties.bindings && !search.parameters.properties.accountId && !search.parameters.properties.sql);

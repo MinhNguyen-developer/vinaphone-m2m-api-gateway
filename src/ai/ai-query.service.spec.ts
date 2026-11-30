@@ -40,6 +40,21 @@ describe('AI query descriptor and transaction boundary', () => {
       resolver,
     };
   }
+  it.each(['groups', 'sim_codes'] as const)(
+    'blocks a punctuation-truncated %s query before SQL',
+    async (resource) => {
+      const { service, transaction } = setup();
+      await expect(
+        tenant(() =>
+          service.execute(
+            { kind: 'search', resource, query: 'VN37' },
+            { userText: 'Tìm VN37-8', bindings: [] },
+          ),
+        ),
+      ).rejects.toBeInstanceOf(BadRequestException);
+      expect(transaction).not.toHaveBeenCalled();
+    },
+  );
   it('stores only the descriptor/summary and rereads under the same UUID', async () => {
     const { service, transaction, executeRaw } = setup();
     const { stored, result } = await tenant(() =>
