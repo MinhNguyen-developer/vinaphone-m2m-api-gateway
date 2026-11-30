@@ -1,3 +1,19 @@
+/** A numeric endpoint belongs to a filter only when an explicit label owns it. */
+function hasNumericFilterOwner(before: string, value: string): boolean {
+  const owner =
+    /(?:^|[^\p{L}\p{N}_])(trạng thái(?: nội bộ| vinaphone)?|status(?:es)?|số lượng(?: sim| thuê bao)?|số sim|count|top|usedmb|kb|mb|gb|tb)\s*(?:[:=]\s*)?((?:\d+\s*(?:,|và|hoặc|đến|tới|[-–—])\s*)*)$/u.exec(
+      before,
+    );
+  if (!owner) return false;
+  if (!/^(?:trạng thái|status)/u.test(owner[1])) return true;
+  // An invalid status cannot absorb a bare month from a following month list.
+  const values = [...(owner[2].match(/\d+/g) ?? []), value].map(Number);
+  const vinaphone = owner[1].includes('vinaphone');
+  return values.every(
+    (n) => n >= (vinaphone ? 0 : 1) && n <= (vinaphone ? 100 : 8),
+  );
+}
+
 /** Resolve only explicit supported month references, once at the original turn. */
 export function verifiedQueryMonth(
   userText: string,
@@ -74,7 +90,8 @@ export function verifiedQueryMonth(
       );
     if (
       previous &&
-      !covered(previous.index, previous.index + previous[1].length)
+      !covered(previous.index, previous.index + previous[1].length) &&
+      !hasNumericFilterOwner(prefix.slice(0, previous.index), previous[1])
     )
       return false;
   }
