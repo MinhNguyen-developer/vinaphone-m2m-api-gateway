@@ -161,15 +161,19 @@ export class AiResourceResolverService {
       );
     const wanted = fold(target);
     const candidates = names
-      .map((c) => ({
-        c,
-        score:
-          distance(wanted, fold(c.label)) /
-          Math.max(wanted.length, fold(c.label).length, 1),
-      }))
-      .filter(({ score }) => score <= 0.4)
+      .map((c) => {
+        const label = fold(c.label);
+        return {
+          c,
+          prefix: wanted.length > 0 && label.startsWith(wanted),
+          score:
+            distance(wanted, label) / Math.max(wanted.length, label.length, 1),
+        };
+      })
+      .filter(({ prefix, score }) => prefix || score <= 0.4)
       .sort(
         (a, b) =>
+          Number(b.prefix) - Number(a.prefix) ||
           a.score - b.score ||
           a.c.label.localeCompare(b.c.label, 'vi') ||
           a.c.id.localeCompare(b.c.id),

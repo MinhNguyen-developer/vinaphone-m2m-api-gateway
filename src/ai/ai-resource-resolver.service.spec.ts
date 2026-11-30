@@ -158,6 +158,65 @@ describe('AI exact and suggested resource resolution', () => {
       },
     });
   });
+  it.each(['groups', 'sim_codes'] as const)(
+    'suggests a short prefix for %s without selecting it',
+    async (resource) => {
+      const candidate = { ...row, label: 'VN247' };
+      const { resolver } = make([], [{ total: 1 }], [candidate]);
+      await expect(
+        tenant(() =>
+          resolver.resolve(resource, 'VN', 'target', {
+            userText: 'Thêm SIM vào mã hoặc nhóm VN',
+            bindings: [],
+          }),
+        ),
+      ).rejects.toMatchObject({
+        view: {
+          resource,
+          requested: 'VN',
+          status: 'pending',
+          candidates: [candidate],
+        },
+      });
+    },
+  );
+  it('ranks prefix matches before closer spelling-only suggestions', async () => {
+    const prefix = { ...row, label: 'VN247' };
+    const typo = { ...row, id: randomUUID(), label: 'VN3' };
+    const { resolver } = make([], [{ total: 2 }], [typo, prefix]);
+    await expect(
+      tenant(() =>
+        resolver.resolve('sim_codes', 'VN2', 'target', {
+          userText: 'Gán mã VN2',
+          bindings: [],
+        }),
+      ),
+    ).rejects.toMatchObject({
+      view: { status: 'pending', candidates: [prefix, typo] },
+    });
+  });
+  it('limits short-prefix suggestions to five in a stable order', async () => {
+    const candidates = Array.from({ length: 6 }, (_, i) => ({
+      ...row,
+      id: randomUUID(),
+      label: `VN24${i}`,
+    }));
+    const { resolver } = make(
+      [],
+      [{ total: candidates.length }],
+      [...candidates].reverse(),
+    );
+    await expect(
+      tenant(() =>
+        resolver.resolve('sim_codes', 'VN', 'target', {
+          userText: 'Gán mã VN',
+          bindings: [],
+        }),
+      ),
+    ).rejects.toMatchObject({
+      view: { status: 'pending', candidates: candidates.slice(0, 5) },
+    });
+  });
   it.each(['VN38', id, 'VN3'])(
     'blocks an invented target or candidate UUID %s',
     async (target) => {
