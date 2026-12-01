@@ -19,6 +19,7 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { Observable, concat, from, interval, map, merge } from 'rxjs';
 import { Public } from '../auth/public.decorator';
+import { SyncRunsService } from './sync-runs.service';
 import {
   SyncService,
   type SyncJobName,
@@ -32,6 +33,7 @@ export class SyncController {
   constructor(
     private readonly syncService: SyncService,
     private readonly configService: ConfigService,
+    private readonly syncRuns: SyncRunsService,
   ) {}
 
   @Get('status')
@@ -66,7 +68,7 @@ export class SyncController {
       throw new UnauthorizedException('Invalid cron secret');
     }
 
-    void this.syncService.syncEligibleAccounts().catch(() => undefined);
+    void this.syncRuns.startEligibleAccounts().catch(() => undefined);
 
     return { triggered: true, timestamp: new Date().toISOString() };
   }
@@ -75,9 +77,10 @@ export class SyncController {
   @ApiOperation({ summary: 'Trigger SIM sync from Vinaphone API' })
   @Post('sims')
   @HttpCode(HttpStatus.OK)
-  triggerSims(@Request() req: { user: { accountId: string } }) {
-    void this.syncService.syncSims(req.user.accountId);
+  async triggerSims(@Request() req: { user: { accountId: string } }) {
+    const accepted=await this.syncRuns.start(req.user.accountId,{jobs:['sims']});
     return {
+      runId:accepted.runId,
       triggered: true,
       job: 'syncSims',
       timestamp: new Date().toISOString(),
@@ -88,9 +91,10 @@ export class SyncController {
   @ApiOperation({ summary: 'Trigger rating plan sync from Vinaphone API' })
   @Post('rating-plans')
   @HttpCode(HttpStatus.OK)
-  triggerRatingPlans(@Request() req: { user: { accountId: string } }) {
-    void this.syncService.syncRatingPlans(req.user.accountId);
+  async triggerRatingPlans(@Request() req: { user: { accountId: string } }) {
+    const accepted=await this.syncRuns.start(req.user.accountId,{jobs:['ratingPlans']});
     return {
+      runId:accepted.runId,
       triggered: true,
       job: 'syncRatingPlans',
       timestamp: new Date().toISOString(),
@@ -101,9 +105,10 @@ export class SyncController {
   @ApiOperation({ summary: 'Trigger group SIM sync from Vinaphone API' })
   @Post('group-sims')
   @HttpCode(HttpStatus.OK)
-  triggerGroupSims(@Request() req: { user: { accountId: string } }) {
-    void this.syncService.syncGroupSims(req.user.accountId);
+  async triggerGroupSims(@Request() req: { user: { accountId: string } }) {
+    const accepted=await this.syncRuns.start(req.user.accountId,{jobs:['groupSims']});
     return {
+      runId:accepted.runId,
       triggered: true,
       job: 'syncGroupSims',
       timestamp: new Date().toISOString(),
@@ -117,11 +122,10 @@ export class SyncController {
   })
   @Post('monthly-usage')
   @HttpCode(HttpStatus.OK)
-  triggerMonthlyUsage(@Request() req: { user: { accountId: string } }) {
-    void this.syncService
-      .syncMonthlyUsage(req.user.accountId)
-      .catch(() => undefined);
+  async triggerMonthlyUsage(@Request() req: { user: { accountId: string } }) {
+    const accepted=await this.syncRuns.start(req.user.accountId,{jobs:['monthlyUsage']});
     return {
+      runId:accepted.runId,
       triggered: true,
       job: 'syncMonthlyUsage',
       timestamp: new Date().toISOString(),

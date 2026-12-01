@@ -2,6 +2,7 @@ import {
   IsOptional,
   IsString,
   IsInt,
+  IsNumber,
   IsDateString,
   Min,
 } from 'class-validator';
@@ -12,7 +13,7 @@ export class PatchSimDto {
   note?: string | null;
 
   @IsOptional()
-  @IsInt()
+  @IsNumber({ maxDecimalPlaces: 2 })
   @Min(0)
   usedMB?: number;
 

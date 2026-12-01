@@ -1,4 +1,12 @@
-import { IsOptional, IsInt, IsString, IsUUID, Min, Max } from 'class-validator';
+import {
+  IsOptional,
+  IsInt,
+  IsString,
+  IsUUID,
+  Min,
+  Max,
+  Matches,
+} from 'class-validator';
 import { Type } from 'class-transformer';
 import { ApiPropertyOptional } from '@nestjs/swagger';
 
@@ -50,11 +58,19 @@ export class QueryMasterSimDto {
     description:
       'Sắp xếp. Format: "field:asc" hoặc "field:desc". ' +
       'Allowed: phoneNumber, imsi, internalImsi, ratingPlanName, ' +
-      'usedMB, contractCode.',
+      'usedMB, contractCode, simGroups, currentUsedMB, remainingMB.',
   })
   @IsOptional()
   @IsString()
   sort?: string;
+
+  @ApiPropertyOptional({
+    description:
+      'Tháng dung lượng YYYY-MM; mặc định tháng hiện tại theo GMT+7.',
+  })
+  @IsOptional()
+  @Matches(/^\d{4}-(0[1-9]|1[0-2])$/)
+  month?: string;
 
   @ApiPropertyOptional({ description: 'Lọc theo nhóm thiết bị (UUID)' })
   @IsOptional()

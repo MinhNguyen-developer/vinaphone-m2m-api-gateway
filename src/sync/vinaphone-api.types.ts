@@ -67,7 +67,7 @@ export interface QuickSearchSimItem {
   /** 2=Đang hoạt động, 3=Khoá 1 chiều, 4=Khoá 2 chiều, 5=Huỷ */
   status: VinaphoneSimStatus;
   imsi: number;
-  usagedData: number; // bytes
+  usagedData?: number | string | null; // bytes; binary MB = bytes / 1024²
   ratingPlanName: string;
   ratingPlanId: number;
   apnId: number | null;
@@ -111,7 +111,7 @@ export interface GroupSimItem {
 
 export interface UsedDataItem {
   msisdn: number;
-  usedData: string; // e.g. "65008912198" (in bytes)
+  usedData: string | number | null; // e.g. "65008912198" (in bytes)
 }
 
 export interface QuickSearchPageable {
