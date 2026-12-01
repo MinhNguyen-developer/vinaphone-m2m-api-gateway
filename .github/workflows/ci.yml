@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend-ci:
+    name: Backend CI
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: ci_test_only
+          POSTGRES_DB: vinaphone_ci_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ci -d vinaphone_ci_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      DATABASE_URL: postgresql://ci:ci_test_only@localhost:5432/vinaphone_ci_test
+      AI_TEST_DATABASE_URL: postgresql://ci:ci_test_only@localhost:5432/vinaphone_ci_test
+      SYNC_TEST_DATABASE_URL: postgresql://ci:ci_test_only@localhost:5432/vinaphone_ci_test
+      USAGE_TEST_DATABASE_URL: postgresql://ci:ci_test_only@localhost:5432/vinaphone_ci_test
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Apply migrations to test database
+        run: npx prisma migrate deploy
+
+      - name: Run all tests
+        run: npm test -- --ci --runInBand
+
+      - name: Build
+        run: npm run build
