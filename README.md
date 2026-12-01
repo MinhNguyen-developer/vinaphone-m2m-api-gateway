@@ -416,12 +416,59 @@ trong `VINAPHONE_API_EMAIL` sẽ gắn email đó vào UUID đã dành sẵn.
 | 2 | **Timezone:** Lưu DB theo UTC, trả về API format `YYYY-MM-DD HH:mm` theo `UTC+7`. Set `TZ=Asia/Ho_Chi_Minh` trong production. |
 | 3 | **Encoding:** PostgreSQL dùng `ENCODING = 'UTF8'`. Response `Content-Type: application/json; charset=utf-8`. |
 | 4 | **Pagination:** Luôn phân trang. Tối đa `pageSize = 200`. |
-| 5 | **usedMB đơn vị:** Thống nhất **MB** (`Int`). 1 GB = 1024 MB. |
+| 5 | **Dung lượng đã dùng:** MB hệ 1024, làm tròn tối đa 2 chữ số thập phân. Các cột `usedMB`/`dataUsedMB` dùng `Float` / PostgreSQL `double precision`; API vẫn trả JSON number. |
 | 6 | **Sync cron:** Migration này không bật scheduler tự động. Endpoint cron có `CRON_SECRET` chạy tuần tự các job cho account còn token hợp lệ. |
 | 7 | **master_sims.usedMB:** Tính lại mỗi lần sync = `SUM(sims.usedMB WHERE masterSimCode = code)` qua `prisma.sim.aggregate`. |
 | 8 | **Rate limiting:** `@nestjs/throttler` (100 req / 60s mặc định). |
 | 9 | **Prisma client:** Auto-generated vào `src/generated/prisma/` (git-ignored). Chạy lại bằng `npx prisma generate` hoặc tự động qua `postinstall`. |
 | 10 | **Auth:** Vinaphone xác thực email/password; mật khẩu được hash bằng scrypt và token upstream được mã hóa AES-GCM trong DB. JWT nội bộ mang UUID account và hết hạn theo token upstream. |
+
+`syncSims` ưu tiên `quickSearch.usagedData` (byte). Ví dụ `18673973 / 1024²`
+được làm tròn thành `17.81 MB`. Chỉ các SIM thiếu giá trị hợp lệ mới gọi
+`get-data-used`; cả hai nguồn dùng cùng công thức. Nếu vẫn không lấy được dung
+lượng, giữ giá trị cũ và không ghi đè lịch sử bằng 0. `detail-plan.dataUseInMonth`
+cũng dùng công thức này; quota và dữ liệu đã là MB không chia lại.
+
+Triển khai migration `20261130090000_preserve_fractional_usage_mb` bằng
+`npm run db:deploy`, sau đó chạy `npx prisma generate` và build/restart API.
+Dockerfile hiện tại tự chạy migration trước khi khởi động, không cần đổi workflow.
+Migration giữ nguyên số liệu cũ; phần thập phân đã mất chỉ có thể lấy lại bằng
+sync mới. Dừng sync khi triển khai. Không hạ kiểu cột/client về `Int` sau khi đã
+ghi số thập phân vì có thể làm mất độ chính xác; giữ backup trước migration.
+
+Test PostgreSQL cho độ chính xác chạy với `USAGE_TEST_DATABASE_URL` trỏ tới DB tạm.
+Không trỏ biến test này vào DB ứng dụng.
+
+### Đồng bộ chung và lịch sử
+
+- Nút **Đồng bộ** trên topnav mặc định chạy tất cả; menu tùy chọn chọn job và tối đa 100 định danh SĐT/IMSI. Danh mục gói cước/nhóm là toàn tài khoản; phạm vi SIM chỉ áp dụng dữ liệu thuê bao. SIM chủ liên quan được thêm để lấy đúng sản lượng gói.
+- Thứ tự: gói cước → nhóm thuê bao → SIM → thành viên nhóm → dung lượng SIM chủ → dung lượng tháng SIM thường → cảnh báo/tổng hợp. Ghi từng trang/lô thành công trước khi lấy trang tiếp, không chờ tải hết tài khoản mới ghi.
+- `POST /api/v1/sync/runs` tạo lượt, trả HTTP 202 `{runId, run}`. `GET /api/v1/sync/runs/events` truyền SSE `sync-run`/`sync-issue`; log backend dùng cùng runId/step/issueId. Lỗi được phát trước khi đợi retry hoặc persist DB.
+- `GET /api/v1/sync/runs`, `GET /:id`, `GET /:id/issues` là API lịch sử/chi tiết/lỗi phân trang theo account JWT. `POST /:id/retry` tạo lượt mới liên kết lượt gốc; UI hiển thị retryPlan trước khi chạy. Không replay payload cũ hoặc ghi tháng hiện tại vào lịch sử tháng đã qua.
+- Màn `/sync-runs` giữ lịch sử từng lượt trong `sync_runs`, lỗi/target đầy đủ trong `sync_run_issues`; snapshot SSE chỉ kèm preview tối đa 100 lỗi. Retry từ lịch sử xử lý cả các target vượt quá 100 bằng phân trang server. Lịch sử bắt đầu từ feature này, các snapshot cũ vẫn giữ nguyên.
+- Mỗi tài khoản chỉ có một lượt chạy trong API instance, kể cả các endpoint legacy/cron. Request chồng trả 409. Restart đánh dấu lượt dở dang `interrupted`; retry cần người dùng khởi tạo qua lịch sử.
+- Tối đa 3 attempt cho lỗi mạng/timeout/429/5xx hoặc lỗi DB tạm thời; backoff khoảng 2s/4s và jitter. Tôn trọng Retry-After/cooldown; tối đa 60s chờ backoff mỗi đơn vị ngoài timeout HTTP. Lỗi input/constraint/data missing không retry mù quáng.
+- Lỗi một phần giữ bản ghi cũ của đơn vị đó và tiếp tục phần độc lập. Không ghi đè bằng 0/null. `partial` khác `completed`; thời điểm thành công chỉ đổi khi job tương ứng hoàn tất đầy đủ. Thiếu usage/quota tháng thì UI hiển thị `—`.
+- Dung lượng SIM chủ lấy cặp `searchSanLuongThueBao.dataUsed/totalData` (MB), riêng usage SIM lấy quickSearch byte → MB. Không thay dung lượng tháng bằng usage riêng khi chưa có dữ liệu tháng hợp lệ.
+- Đồng bộ tháng SIM thường có thể cần một request/thuê bao; nên thu hẹp scope hoặc bỏ chọn phần này khi không cần. Comment quota/ngày trong code cũ chưa phải hợp đồng rate limit đã xác minh.
+- Migration additive `20261130100000_add_sync_runs` thêm hai bảng lịch sử; chạy `npm run db:deploy`, generate/build/restart như quy trình hiện có. Không thay workflow deploy hoặc bật lịch cron. Cron giữ các job danh mục/SIM hiện có, chưa tự chạy dung lượng tháng.
+
+Integration test: dùng `SYNC_TEST_DATABASE_URL` trỏ **DB PostgreSQL tạm**, chạy `npm test -- --runInBand`; có thể đặt cùng `USAGE_TEST_DATABASE_URL` để kiểm tra cả độ chính xác MB. Không trỏ các biến test vào DB ứng dụng.
+
+Một số DB cũ vẫn có `sync_job_states.last_synced_at NOT NULL` dù Prisma
+đã khai báo nullable. Migration `20261130150000_repair_sync_job_state_nullable_timestamp`
+gỡ ràng buộc cũ để job chưa thành công lần nào có thể lưu trạng thái running/failed
+với lastSyncedAt=null. Chạy `npm run db:deploy` như quy trình hiện có; không gán
+thời điểm thành công giả và không đổi timestamp đã lưu. Khi rollback code, giữ
+constraint nullable vì tương thích với các writer cũ; không khôi phục NOT NULL
+khi còn job chưa có lần thành công.
+
+Màn SIM chủ hỗ trợ sort toàn cục bằng `sort=currentUsedMB:asc|desc`
+(dung lượng đã dùng trong tháng) và `sort=remainingMB:asc|desc` (hạn mức trừ
+dung lượng tháng đã dùng). `month=YYYY-MM` mặc định tháng hiện tại GMT+7.
+Sort/lọc/cách ly account được áp dụng trong DB trước LIMIT/OFFSET; dữ liệu
+thiếu hoặc cặp dung lượng/hạn mức không hợp lệ luôn nằm cuối ở cả hai chiều.
+Các khóa phụ SĐT/UUID giữ thứ tự ổn định giữa các trang. Không có migration mới.
 
 ## Trợ lý AI quản lý SIM nội bộ
 

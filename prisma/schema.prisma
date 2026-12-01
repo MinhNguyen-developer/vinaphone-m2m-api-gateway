@@ -40,6 +40,8 @@ model Account {
   contracts         Contract[]
   monthlyDataUsages MonthlyDataUsage[]
   syncJobStates     SyncJobState[]
+  syncRuns          SyncRun[]
+  syncRunIssues     SyncRunIssue[]
   aiConversations   AiConversation[]
   aiMessages        AiMessage[]
   aiActions         AiAction[]
@@ -61,7 +63,7 @@ model Sim {
   vinaphoneStatus Int?      @map("vinaphone_status")
   /// 1 = Mới, 2 = Đã hoạt động, 3 = Đã xác nhận
   status          Int       @default(1)
-  usedMB          Int       @default(0) @map("used_mb")
+  usedMB          Float     @default(0) @map("used_mb") @db.DoublePrecision
   firstUsedAt     DateTime? @map("first_used_at")
   confirmedAt     DateTime? @map("confirmed_at")
   resetDate       DateTime? @map("reset_date")
@@ -118,7 +120,7 @@ model UsageHistory {
   accountId String @default(dbgenerated("'0f6462cc-2e64-4f50-931b-4e379023ad14'::uuid")) @map("account_id") @db.Uuid
   simId     String @map("sim_id") @db.Uuid
   month     String @db.Char(7)
-  usedMB    Int    @default(0) @map("used_mb")
+  usedMB    Float  @default(0) @map("used_mb") @db.DoublePrecision
 
   account Account @relation(fields: [accountId], references: [id], onDelete: Cascade)
   sim     Sim     @relation(fields: [accountId, simId], references: [accountId, id], onDelete: Cascade)
@@ -149,7 +151,7 @@ model MasterSim {
   phoneNumber       String    @map("phone_number") @db.VarChar(15)
   packageName       String    @map("package_name") @db.VarChar(100)
   packageCapacityMB Int       @map("package_capacity_mb")
-  usedMB            Int       @default(0) @map("used_mb")
+  usedMB            Float     @default(0) @map("used_mb") @db.DoublePrecision
   description       String?   @db.Text
   syncedAt          DateTime? @map("synced_at")
 
@@ -328,7 +330,7 @@ model MonthlyDataUsage {
   month             String @db.Char(7) // "YYYY-MM"
   smsNoiMangUsed    Int?   @map("sms_noi_mang_used")
   smsNgoaiMangUsed  Int?   @map("sms_ngoai_mang_used")
-  dataUsedMB        Int?   @map("data_used_mb")
+  dataUsedMB        Float? @map("data_used_mb") @db.DoublePrecision
   smsQuocTeUsed     Int?   @map("sms_quoc_te_used")
   totalData         Int?   @map("total_data")
   totalSmsNoiMang   Int?   @map("total_sms_noi_mang")
@@ -356,6 +358,60 @@ model SyncJobState {
 
   @@id([accountId, job])
   @@map("sync_job_states")
+}
+
+model SyncRun {
+  id           String    @id @default(uuid()) @db.Uuid
+  accountId    String    @map("account_id") @db.Uuid
+  source       String    @db.VarChar(12)
+  status       String    @db.VarChar(20)
+  jobs         Json
+  scope        Json
+  month        String    @db.Char(7)
+  details      Json
+  revision     Int       @default(0)
+  retryOfRunId String?   @map("retry_of_run_id") @db.Uuid
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  startedAt    DateTime? @map("started_at") @db.Timestamptz(3)
+  finishedAt   DateTime? @map("finished_at") @db.Timestamptz(3)
+
+  account Account        @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  issues  SyncRunIssue[]
+  retryOf SyncRun?       @relation("SyncRunRetries", fields: [accountId, retryOfRunId], references: [accountId, id], onDelete: NoAction, onUpdate: NoAction)
+  retries SyncRun[]      @relation("SyncRunRetries")
+
+  @@unique([accountId, id])
+  @@index([accountId, createdAt(sort: Desc), id(sort: Desc)])
+  @@index([accountId, status, createdAt(sort: Desc)])
+  @@map("sync_runs")
+}
+
+model SyncRunIssue {
+  id              String    @id @default(uuid()) @db.Uuid
+  accountId       String    @map("account_id") @db.Uuid
+  runId           String    @map("run_id") @db.Uuid
+  stepId          String    @map("step_id") @db.VarChar(30)
+  operation       String    @db.VarChar(120)
+  targetKey       String    @map("target_key") @db.VarChar(256)
+  target          Json
+  code            String    @db.VarChar(64)
+  message         String    @db.Text
+  httpStatus      Int?      @map("http_status")
+  attempt         Int       @default(1)
+  maxAttempts     Int       @default(3) @map("max_attempts")
+  status          String    @db.VarChar(20)
+  retryable       Boolean   @default(false)
+  retryAt         DateTime? @map("retry_at") @db.Timestamptz(3)
+  firstOccurredAt DateTime  @default(now()) @map("first_occurred_at") @db.Timestamptz(3)
+  lastOccurredAt  DateTime  @default(now()) @map("last_occurred_at") @db.Timestamptz(3)
+  resolvedAt      DateTime? @map("resolved_at") @db.Timestamptz(3)
+  account         Account   @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  run             SyncRun   @relation(fields: [accountId, runId], references: [accountId, id], onDelete: Cascade)
+
+  @@unique([accountId, runId, stepId, operation, targetKey])
+  @@index([accountId, runId, stepId, status])
+  @@index([accountId, retryAt])
+  @@map("sync_run_issues")
 }
 
 model AiConversation {

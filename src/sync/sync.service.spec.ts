@@ -1,4 +1,4 @@
-import { of } from 'rxjs';
+import { of, throwError } from 'rxjs';
 import { HttpService } from '@nestjs/axios';
 import { ConfigService } from '@nestjs/config';
 import { SyncService } from './sync.service';
@@ -100,9 +100,11 @@ describe('SyncService', () => {
     );
 
     jest.spyOn(service as any, 'getToken').mockResolvedValue('token');
-    jest.spyOn(service as any, 'withRetry').mockImplementation(
-      async (_label: string, fn: () => Promise<unknown>) => fn(),
-    );
+    jest
+      .spyOn(service as any, 'withRetry')
+      .mockImplementation(async (_label: string, fn: () => Promise<unknown>) =>
+        fn(),
+      );
     jest.spyOn(service as any, 'fetchAllSimsQuickSearch').mockResolvedValue([
       {
         msisdn: '0912345678',
@@ -120,9 +122,9 @@ describe('SyncService', () => {
       },
     ]);
     jest.spyOn(service as any, 'syncGroupMembers').mockResolvedValue(undefined);
-    jest.spyOn(service as any, 'recalculateMasterSimUsage').mockResolvedValue(
-      undefined,
-    );
+    jest
+      .spyOn(service as any, 'recalculateMasterSimUsage')
+      .mockResolvedValue(undefined);
 
     prisma.sim.findMany.mockResolvedValue([
       {
@@ -150,12 +152,121 @@ describe('SyncService', () => {
     await service.syncSims(accountId);
 
     expect(alertsService.syncTriggeredAlertsBySimIds).toHaveBeenCalledTimes(2);
-    expect(alertsService.syncTriggeredAlertsBySimIds).toHaveBeenNthCalledWith(1, [
-      'sim-1',
+    expect(alertsService.syncTriggeredAlertsBySimIds).toHaveBeenNthCalledWith(
+      1,
+      ['sim-1'],
+    );
+    expect(alertsService.syncTriggeredAlertsBySimIds).toHaveBeenNthCalledWith(
+      2,
+      ['sim-1'],
+    );
+  });
+
+  it('uses quickSearch byte usage rounded to two decimals in SIM and history writes', async () => {
+    jest
+      .spyOn(service as any, 'fetchAllSimsQuickSearch')
+      .mockResolvedValue([
+        { msisdn: '0912345678', status: 2, sog: '[]', usagedData: 18673973 },
+      ]);
+    await service.syncSims(accountId);
+    expect(prisma.sim.upsert.mock.calls[0][0]).toMatchObject({
+      update: { usedMB: 17.81 },
+      create: { usedMB: 17.81 },
+    });
+    expect(prisma.usageHistory.upsert.mock.calls[0][0]).toMatchObject({
+      update: { usedMB: 17.81 },
+      create: { usedMB: 17.81 },
+    });
+    expect(httpService.post).not.toHaveBeenCalled();
+  });
+
+  it('treats a real quickSearch zero as known usage without fetching a fallback', async () => {
+    jest
+      .spyOn(service as any, 'fetchAllSimsQuickSearch')
+      .mockResolvedValue([
+        { msisdn: '0912345678', status: 2, sog: '[]', usagedData: 0 },
+      ]);
+    await service.syncSims(accountId);
+    expect(prisma.sim.upsert.mock.calls[0][0].update.usedMB).toBe(0);
+    expect(httpService.post).not.toHaveBeenCalled();
+  });
+
+  it('fetches only missing quickSearch usage and applies the same precision to fallback bytes', async () => {
+    jest.spyOn(service as any, 'fetchAllSimsQuickSearch').mockResolvedValue([
+      { msisdn: '0912345678', status: 2, sog: '[]', usagedData: 18673973 },
+      { msisdn: '0987654321', status: 2, sog: '[]', usagedData: null },
     ]);
-    expect(alertsService.syncTriggeredAlertsBySimIds).toHaveBeenNthCalledWith(2, [
-      'sim-1',
-    ]);
+    httpService.post.mockReturnValue(
+      of({
+        data: [
+          { msisdn: '0987654321', usedData: '18673973' },
+          { msisdn: '0912345678', usedData: '0' },
+        ],
+      }),
+    );
+    await service.syncSims(accountId);
+    expect(httpService.post).toHaveBeenCalledWith(
+      expect.stringContaining('/get-data-used'),
+      ['0987654321'],
+      expect.anything(),
+    );
+    expect(
+      prisma.sim.upsert.mock.calls.map(([args]) => args.update.usedMB),
+    ).toEqual([17.81, 17.81]);
+  });
+
+  it.each(['failed', 'missing', 'invalid'])(
+    'preserves stored usage/history when fallback is %s',
+    async (response) => {
+      jest
+        .spyOn(service as any, 'fetchAllSimsQuickSearch')
+        .mockResolvedValue([
+          { msisdn: '0912345678', status: 2, sog: '[]', usagedData: null },
+        ]);
+      httpService.post.mockReturnValue(
+        response === 'failed'
+          ? throwError(() => new Error('upstream unavailable'))
+          : of({
+              data:
+                response === 'missing'
+                  ? []
+                  : [{ msisdn: '0912345678', usedData: 'invalid' }],
+            }),
+      );
+      await service.syncSims(accountId);
+      expect(prisma.sim.upsert.mock.calls[0][0].update).not.toHaveProperty(
+        'usedMB',
+      );
+      expect(prisma.usageHistory.upsert).not.toHaveBeenCalled();
+      expect(
+        (await service.getSyncStatus(accountId)).syncSims.progress,
+      ).toContain('1 SIM chưa tải được dung lượng');
+    },
+  );
+
+  it('rounds detail-plan bytes to two decimals without converting its MB quota again', async () => {
+    jest
+      .spyOn(service as any, 'fetchSimDetailPlan')
+      .mockResolvedValue({ dataUseInMonth: 18673973, limitDataUsage: 1024 });
+    const result = await (service as any).fetchAllDetailPlans(
+      [84123456789],
+      10000,
+    );
+    expect(result.get('84123456789')).toEqual({
+      dataUsedMB: 17.81,
+      totalData: 1024,
+    });
+  });
+
+  it('does not replace monthly usage with zero when detail-plan has unknown usage', async () => {
+    jest
+      .spyOn(service as any, 'fetchSimDetailPlan')
+      .mockResolvedValue({ dataUseInMonth: null, limitDataUsage: 1024 });
+    const result = await (service as any).fetchAllDetailPlans(
+      [84123456789],
+      10000,
+    );
+    expect(result.size).toBe(0);
   });
 
   describe.each([false, true])('when the SIM already exists: %s', (exists) => {
