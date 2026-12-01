@@ -469,3 +469,127 @@ dung lượng tháng đã dùng). `month=YYYY-MM` mặc định tháng hiện t�
 Sort/lọc/cách ly account được áp dụng trong DB trước LIMIT/OFFSET; dữ liệu
 thiếu hoặc cặp dung lượng/hạn mức không hợp lệ luôn nằm cuối ở cả hai chiều.
 Các khóa phụ SĐT/UUID giữ thứ tự ổn định giữa các trang. Không có migration mới.
+
+## Trợ lý AI quản lý SIM nội bộ
+
+Trợ lý dùng LangChain TypeScript và OpenAI trong gateway. Dashboard mở trợ lý qua
+nút **Trợ lý AI** ở thanh điều hướng. Có thể tạo/sửa/xóa nhóm nội bộ và mã SIM,
+thêm/gỡ thành viên, đổi trạng thái nội bộ hoặc chuẩn bị file Excel.
+
+Mỗi thao tác ghi chỉ tạo đề xuất: UI hiển thị SĐT, IMSI và thay đổi dự kiến từ DB.
+User phải bấm **Xác nhận thực hiện**; tin nhắn “đồng ý” không thực thi. Đề xuất lưu
+trong DB và hết hạn sau 15 phút. Dữ liệu đổi sau preview yêu cầu duyệt lại; confirm
+lặp cùng action không ghi lần hai. Đổi về Mới chỉ đổi status, không reset lịch sử.
+
+### Cấu hình local và production
+
+Thêm vào `.env` của **API** (production: GitHub secret `ENV_FILE`):
+
+```dotenv
+OPENAI_API_KEY=<OpenAI API key của server>
+OPENAI_MODEL=<model OpenAI hỗ trợ tool calling>
+```
+
+Không đặt API key trong Vite/dashboard. Không tự chuyển model khi quota hoặc API
+báo lỗi. Nếu chưa có hai biến này, API thông thường vẫn khởi động; chat báo AI chưa
+khả dụng. Việc xác nhận/hủy đề xuất hợp lệ không cần gọi OpenAI.
+
+Migration AI tạo `ai_conversations`, `ai_messages`, `ai_actions`, `ai_imports` và các
+quan hệ/index. Phase 2 thêm trạng thái lưu trữ và `lastActivityAt`, backfill từ lịch sử
+cũ; không thay đổi dữ liệu nghiệp vụ. Local cần chạy trong repo API, với
+`DATABASE_URL` trỏ đúng DB local:
+
+```sh
+npm run db:deploy
+npx prisma generate
+npm run start:dev
+```
+
+Container production vẫn tự chạy migration khi startup theo Dockerfile hiện có;
+workflow deploy không thay đổi. Không cần Python service, Redis queue hoặc cron EC2
+riêng. Hội thoại và kết quả giữ trong DB theo account; cleanup chạy trong NestJS.
+
+### Phase 2: toàn nhóm, danh sách nhập và session
+
+- Yêu cầu như “Gỡ toàn bộ SIM khỏi nhóm TEST” dùng phạm vi nhóm: backend tự lấy đầy đủ
+  thành viên, hiện preview và chờ xác nhận. Thành viên thay đổi trước confirm thì phải
+  duyệt lại. Không cần nhập lại từng SĐT/IMSI.
+- Tác vụ nằm dưới đúng câu trả lời trong timeline. Tác vụ chờ duyệt mở sẵn; tác vụ đã
+  kết thúc thu gọn bằng Collapse và có thể mở lại để xem chi tiết.
+- **Nhập Excel/CSV** hỗ trợ `.xlsx`, `.xls`, CSV UTF-8, chọn sheet/dòng tiêu đề/cột.
+  File chỉ được đọc trong trình duyệt; server lưu tên file, mapping và định danh đã
+  xác minh theo session, không lưu file gốc. Reload có thể chọn lại danh sách đã nhập.
+  Một dòng có nhiều định danh phải khớp cùng một SIM; lỗi một dòng chặn toàn danh sách.
+- Giới hạn nhập: 2 MiB/file, 500 dòng dữ liệu; worker dừng sau 5 giây. File quá phức tạp
+  bị từ chối toàn bộ: tối đa 20 MiB giải nén ZIP, 10.000 dòng vật lý, 256 cột và
+  150.000 cell records trong workbook. Không cắt ngầm phần dữ liệu ngoài giới hạn.
+- SheetJS được pin ở bản chính thức 0.20.3 từ `cdn.sheetjs.com` để vá các lỗi bảo mật
+  đường đọc file trong bản npm cũ. `npm ci` cần truy cập được nguồn tarball này.
+- Có **Lưu trữ / Bỏ lưu trữ / Xoá** và bộ lọc session. Session lưu trữ vẫn chat được,
+  được miễn cleanup cho đến khi user xoá. Xoá session chỉ dọn lịch sử, đề xuất và
+  danh sách nhập; không hoàn tác hoặc xoá SIM/nhóm/mã đã được cập nhật.
+- Cron mỗi giờ xoá session chưa lưu trữ không hoạt động ít nhất **72 giờ**; tính từ
+  tương tác thật (tin nhắn, nhập danh sách, confirm/cancel/export, lưu trữ). GET/polling
+  và khôi phục lease không gia hạn. Lượt agent đang chạy hợp lệ được bỏ qua; token
+  Vinaphone hết hạn không cản trở cleanup.
+
+**Khi nâng phiên bản:** session cũ mặc định chưa lưu trữ. Các session đã inactive quá
+72 giờ sẽ đủ điều kiện bị xoá ở tick cleanup tiếp theo; lưu trữ trước nếu cần giữ.
+
+Endpoint thêm: `POST/GET /ai/conversations/:id/imports`,
+`PATCH /ai/conversations/:id` với `{ archived: boolean }`,
+`DELETE /ai/conversations/:id`; danh sách nhận query `archived=true|false`.
+
+### Giới hạn phiên bản đầu
+
+- Tối đa 500 SIM cho một lệnh ghi và 10.000 dòng/file Excel; vượt giới hạn sẽ báo lỗi,
+  không tự cắt hoặc chia yêu cầu.
+- Một lượt AI đang chạy/account, tối đa 4 lượt/process; 10 tin nhắn/phút/account.
+- Deadline agent 45 giây; tối đa 6 lượt model và 8 lần gọi tool/tin nhắn.
+- SĐT, IMSI gốc/nội bộ được đối chiếu chính xác. Trùng định danh hoặc sai thành viên
+  cần user làm rõ; không tự bỏ SIM lỗi để thực hiện phần còn lại.
+- Agent không thể sửa thông tin gốc Vinaphone, reset hoặc xóa bản ghi SIM.
+- Export hỏi phạm vi/cột còn thiếu, đóng băng đối tượng và cột đã duyệt; giá trị dữ
+  liệu lấy tại lúc xuất. SĐT/IMSI là ô text, giữ số 0 đầu.
+
+### Kiểm tra không tiêu tốn quota OpenAI
+
+```sh
+npm test -- --runInBand
+npm run build
+```
+
+Suite PostgreSQL là opt-in, cần DB test riêng đã chạy migration (không dùng DB ứng dụng):
+
+```sh
+AI_TEST_DATABASE_URL=postgresql://<user>:<password>@<host>:<port>/<test_db> \
+  npm test -- --runInBand src/ai/ai-postgres.integration.spec.ts src/ai/ai-phase2.integration.spec.ts
+```
+
+Suite tạo tài khoản/bản ghi test riêng và xóa chúng sau khi chạy. Kiểm tra bao gồm
+confirm đồng thời, retry, rollback, tenant isolation, source-field immutability,
+export và lượt LLM đến muộn. Các suite khác dùng provider giả; không gọi OpenAI thật.
+
+### AI assistant phase 3
+
+Chat streams public response text using an authenticated POST SSE endpoint at
+`/api/v1/ai/conversations/:id/messages/stream`. Proposals still require explicit
+confirmation. The JSON message endpoint remains available. Interrupted streams
+recover from persisted conversation status; retry with the same `requestId` does
+not rerun the model. Closing the panel does not cancel a turn.
+
+`APP_ENV=staging` enables the activity panel on staging even with a production
+frontend build. Local defaults to `NODE_ENV=development`. On production leave
+`APP_ENV` unset and use `NODE_ENV=production` (or set `APP_ENV=production`). Only
+`development`, `local`, and `staging` emit actual tool/model activity. Traces are
+transient and are not saved in the DB; completed messages and proposals are saved.
+No prompts, credentials, reasoning blocks, or raw tool result rows are exposed.
+
+SSE responses send `X-Accel-Buffering: no` and a heartbeat every 10 seconds, below
+the existing Nginx read timeout. No deployment workflow or database migration is
+needed for phase 3. Any additional reverse proxy must honor this response header
+and avoid caching/buffering `text/event-stream`.
+
+Drag one `.xlsx`, `.xls`, or `.csv` file (maximum 2 MiB) into chat to open the
+existing sheet/column preview. This does not import automatically or send a chat
+message. Only verified selected rows are stored; the original file is not stored.

@@ -1,6 +1,10 @@
 export const LEGACY_ACCOUNT_ID = '0f6462cc-2e64-4f50-931b-4e379023ad14';
 
 const TENANT_MODELS = new Set([
+  'AiConversation',
+  'AiMessage',
+  'AiAction',
+  'AiImport',
   'Sim',
   'UsageHistory',
   'SimCode',
@@ -50,7 +54,8 @@ function transform(value: unknown, accountId: string): unknown {
   if (Array.isArray(value)) {
     return value.map((entry) => transform(entry, accountId));
   }
-  if (!value || typeof value !== 'object' || value instanceof Date) return value;
+  if (!value || typeof value !== 'object' || value instanceof Date)
+    return value;
 
   const result: Record<string, unknown> = {};
   for (const [key, entry] of Object.entries(value)) {
@@ -70,13 +75,16 @@ function addAccountId(value: unknown, accountId: string): unknown {
   if (Array.isArray(value)) {
     return value.map((entry) => addAccountId(entry, accountId));
   }
-  if (!value || typeof value !== 'object' || value instanceof Date) return value;
+  if (!value || typeof value !== 'object' || value instanceof Date)
+    return value;
   return { ...(value as Record<string, unknown>), accountId };
 }
 
 function scopeWhere(value: unknown, accountId: string): unknown {
-  if (Array.isArray(value)) return value.map((entry) => scopeWhere(entry, accountId));
-  if (!value || typeof value !== 'object' || value instanceof Date) return value;
+  if (Array.isArray(value))
+    return value.map((entry) => scopeWhere(entry, accountId));
+  if (!value || typeof value !== 'object' || value instanceof Date)
+    return value;
 
   const scoped = { ...(value as Record<string, unknown>), accountId };
   for (const [key, entry] of Object.entries(scoped)) {

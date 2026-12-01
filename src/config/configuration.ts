@@ -1,5 +1,6 @@
 export default () => ({
   nodeEnv: process.env.NODE_ENV || 'development',
+  appEnv: process.env.APP_ENV || process.env.NODE_ENV || 'development',
   port: parseInt(process.env.PORT ?? '3000', 10),
   apiPrefix: process.env.API_PREFIX || 'api/v1',
   frontendUrl: process.env.FRONTEND_URL || 'http://localhost:5173',
@@ -24,6 +25,10 @@ export default () => ({
     ),
   },
   tokenEncryptionKey: process.env.VINAPHONE_TOKEN_ENCRYPTION_KEY || '',
+  ai: {
+    apiKey: process.env.OPENAI_API_KEY || '',
+    model: process.env.OPENAI_MODEL || '',
+  },
 
   syncCron: process.env.SYNC_CRON || '*/10 * * * *',
   /** Secret sent by Vercel Cron in the Authorization: Bearer header */

@@ -42,6 +42,10 @@ model Account {
   syncJobStates     SyncJobState[]
   syncRuns          SyncRun[]
   syncRunIssues     SyncRunIssue[]
+  aiConversations   AiConversation[]
+  aiMessages        AiMessage[]
+  aiActions         AiAction[]
+  aiImports         AiImport[]
 
   @@map("accounts")
 }
@@ -408,4 +412,89 @@ model SyncRunIssue {
   @@index([accountId, runId, stepId, status])
   @@index([accountId, retryAt])
   @@map("sync_run_issues")
+}
+
+model AiConversation {
+  id             String      @id @default(uuid()) @db.Uuid
+  accountId      String      @map("account_id") @db.Uuid
+  title          String      @default("Hội thoại mới") @db.VarChar(100)
+  activeTurnId   String?     @map("active_turn_id") @db.Uuid
+  leaseExpiresAt DateTime?   @map("lease_expires_at") @db.Timestamptz(3)
+  createdAt      DateTime    @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt      DateTime    @updatedAt @map("updated_at") @db.Timestamptz(3)
+  archivedAt     DateTime?   @map("archived_at") @db.Timestamptz(3)
+  lastActivityAt DateTime    @default(now()) @map("last_activity_at") @db.Timestamptz(3)
+  account        Account     @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  messages       AiMessage[]
+  actions        AiAction[]
+  imports        AiImport[]
+
+  @@unique([accountId, id])
+  @@index([accountId, updatedAt])
+  @@index([accountId, archivedAt, lastActivityAt, id], map: "ai_conversations_retention_idx")
+  @@map("ai_conversations")
+}
+
+model AiImport {
+  id             String         @id @default(uuid()) @db.Uuid
+  accountId      String         @map("account_id") @db.Uuid
+  conversationId String         @map("conversation_id") @db.Uuid
+  requestId      String         @map("request_id") @db.Uuid
+  filename       String         @db.VarChar(255)
+  sheet          String         @db.VarChar(100)
+  mapping        Json
+  rows           Json
+  rowCount       Int            @map("row_count")
+  simCount       Int            @map("sim_count")
+  payloadHash    String         @map("payload_hash") @db.VarChar(64)
+  createdAt      DateTime       @default(now()) @map("created_at") @db.Timestamptz(3)
+  account        Account        @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  conversation   AiConversation @relation(fields: [accountId, conversationId], references: [accountId, id], onDelete: Cascade)
+
+  @@unique([accountId, conversationId, requestId], map: "ai_imports_request_key")
+  @@index([accountId, conversationId, createdAt, id], map: "ai_imports_conversation_idx")
+  @@map("ai_imports")
+}
+
+model AiMessage {
+  id             String         @id @default(uuid()) @db.Uuid
+  accountId      String         @map("account_id") @db.Uuid
+  conversationId String         @map("conversation_id") @db.Uuid
+  requestId      String         @map("request_id") @db.Uuid
+  role           String         @db.VarChar(20)
+  status         String         @default("completed") @db.VarChar(20)
+  content        String         @db.Text
+  payload        Json?
+  createdAt      DateTime       @default(now()) @map("created_at") @db.Timestamptz(3)
+  account        Account        @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  conversation   AiConversation @relation(fields: [accountId, conversationId], references: [accountId, id], onDelete: Cascade)
+  actions        AiAction[]
+
+  @@unique([accountId, conversationId, requestId, role])
+  @@unique([accountId, conversationId, id])
+  @@index([accountId, conversationId, createdAt, id])
+  @@map("ai_messages")
+}
+
+model AiAction {
+  id              String         @id @default(uuid()) @db.Uuid
+  accountId       String         @map("account_id") @db.Uuid
+  conversationId  String         @map("conversation_id") @db.Uuid
+  sourceMessageId String         @map("source_message_id") @db.Uuid
+  operation       String         @db.VarChar(50)
+  status          String         @default("pending") @db.VarChar(20)
+  command         Json
+  preview         Json
+  snapshot        String         @db.VarChar(64)
+  result          Json?
+  expiresAt       DateTime       @map("expires_at") @db.Timestamptz(3)
+  createdAt       DateTime       @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt       DateTime       @updatedAt @map("updated_at") @db.Timestamptz(3)
+  account         Account        @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  conversation    AiConversation @relation(fields: [accountId, conversationId], references: [accountId, id], onDelete: Cascade)
+  sourceMessage   AiMessage      @relation(fields: [accountId, conversationId, sourceMessageId], references: [accountId, conversationId, id], onDelete: Cascade)
+
+  @@unique([accountId, sourceMessageId])
+  @@index([accountId, conversationId, createdAt])
+  @@map("ai_actions")
 }

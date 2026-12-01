@@ -20,6 +20,7 @@ import { DashboardModule } from './dashboard/dashboard.module';
 import { SimCodesModule } from './sim-codes/sim-codes.module';
 import { BackupModule } from './backup/backup.module';
 import { TenantContextInterceptor } from './auth/tenant-context.interceptor';
+import { AiModule } from './ai/ai.module';
 
 @Module({
   imports: [
@@ -44,9 +45,8 @@ import { TenantContextInterceptor } from './auth/tenant-context.interceptor';
     DashboardModule,
     SimCodesModule,
     BackupModule,
+    AiModule,
   ],
-  providers: [
-    { provide: APP_INTERCEPTOR, useClass: TenantContextInterceptor },
-  ],
+  providers: [{ provide: APP_INTERCEPTOR, useClass: TenantContextInterceptor }],
 })
 export class AppModule {}
