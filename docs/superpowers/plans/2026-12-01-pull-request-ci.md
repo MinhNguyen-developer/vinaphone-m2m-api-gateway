@@ -41,8 +41,8 @@
 ### Task 3: GitHub enforcement and final verification
 
 **Interface:** requires the exact job names produced by Tasks1/2 on main.
-- [ ] Fresh review both CI diffs against this spec; address important findings.
-- [ ] Push feature changes, observe actual CI runs and inspect failures if any.
-- [ ] Configure/preserve branch protection on both main branches and require their CI jobs.
-- [ ] Verify remote run conclusions and saved protection; document blockers precisely.
-- [ ] Cleanup only owned temporary files/container; report commits, checks and enforcement state.
+- [x] Fresh review both CI diffs against this spec; address important findings.
+- [x] Push feature changes, observe actual CI runs and inspect failures if any.
+- [x] Configure/preserve branch protection on both main branches and require their CI jobs.
+- [x] Verify remote run conclusions and saved protection; document blockers precisely.
+- [x] Cleanup only owned temporary files/container; report commits, checks and enforcement state.
