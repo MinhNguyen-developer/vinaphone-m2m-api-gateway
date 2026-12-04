@@ -10,6 +10,7 @@ import { getCurrentAccountId } from '../prisma/tenant-context';
 import { GroupsService } from '../groups/groups.service';
 import { SimCodesService } from '../sim-codes/sim-codes.service';
 import { SimsService } from '../sims/sims.service';
+import { SIM_STATUS_LABELS } from '../types/common';
 import {
   AiResourceResolverService,
   hasLiteralEvidence,
@@ -53,16 +54,6 @@ const ID_COLUMNS = [
   { key: 'imsi', label: 'IMSI' },
   { key: 'internalImsi', label: 'IMSI nội bộ' },
 ];
-const STATUS: Record<number, string> = {
-  1: 'Mới',
-  2: 'Đang hoạt động',
-  3: 'Đã xác nhận',
-  4: 'Đã hủy',
-  5: 'Đã khoá',
-  6: 'Chờ huỷ',
-  7: 'Chờ thu hồi',
-  8: 'Chờ khoá',
-};
 const TITLES: Record<ResolvedAiCommand['operation'], string> = {
   create_group: 'Tạo nhóm nội bộ',
   update_group: 'Sửa nhóm nội bộ',
@@ -908,7 +899,7 @@ export class AiDomainService {
         sims.some((sim) => sim.status !== 2 && sim.status !== 3)
       )
         this.invalid(
-          'Chỉ có thể xác nhận SIM đã hoạt động; SIM đã xác nhận được giữ nguyên',
+          'Chỉ có thể xác nhận SIM đang chờ xác nhận. SIM đang hoạt động được giữ nguyên.',
           review,
         );
       preview.columns.push(
@@ -917,8 +908,8 @@ export class AiDomainService {
       );
       preview.rows = sims.map((sim) => ({
         ...displayIdentity(sim),
-        before: STATUS[sim.status!],
-        after: STATUS[command.status!],
+        before: SIM_STATUS_LABELS[sim.status!] ?? sim.status ?? null,
+        after: SIM_STATUS_LABELS[command.status!] ?? command.status ?? null,
       }));
       const changes = sims.filter(
         (sim) => sim.status !== command.status,
@@ -1215,7 +1206,7 @@ export class AiDomainService {
       case 'vinaphoneStatus':
         return this.vinaphoneStatusLabel(sim.vinaphoneStatus, sim.systemStatus);
       case 'status':
-        return STATUS[sim.status] ?? sim.status;
+        return SIM_STATUS_LABELS[sim.status] ?? sim.status;
       case 'sogMembership':
         return sim.sogIsOwner == null
           ? null

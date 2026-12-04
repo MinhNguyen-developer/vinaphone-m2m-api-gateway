@@ -321,7 +321,7 @@ export class SimsService {
     if (dto.action === SimStatusAction.CONFIRM) {
       if (sim.status !== SimStatus.ACTIVE) {
         throw new BadRequestException(
-          'Chỉ có thể xác nhận SIM đang ở trạng thái "Đã hoạt động"',
+          'Chỉ có thể xác nhận SIM đang ở trạng thái "Chờ xác nhận"',
         );
       }
       return this.prisma.sim.update({
@@ -414,7 +414,7 @@ export class SimsService {
             sim.status !== SimStatus.CONFIRMED,
         )
       )
-        throw new BadRequestException('Chỉ có thể xác nhận SIM đã hoạt động');
+        throw new BadRequestException('Chỉ có thể xác nhận SIM đang chờ xác nhận');
       const changed = sims
         .filter((sim) => sim.status !== status)
         .map((sim) => sim.id);

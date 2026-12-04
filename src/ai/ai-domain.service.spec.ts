@@ -189,8 +189,8 @@ describe('AI domain proposal safety', () => {
           phoneNumber: '0912345678',
           imsi: '452021234567890',
           internalImsi: '1234567890',
-          before: 'Đang hoạt động',
-          after: 'Đã xác nhận',
+          before: 'Chờ xác nhận',
+          after: 'Đang hoạt động',
         },
       ],
     });
@@ -401,7 +401,7 @@ describe('AI domain proposal safety', () => {
         phone: '0912345678',
         imsi: '452021234567890',
         usedMB: 2048,
-        status: 'Đang hoạt động',
+        status: 'Chờ xác nhận',
       },
     ]);
     expect(result.total).toBe(1);
