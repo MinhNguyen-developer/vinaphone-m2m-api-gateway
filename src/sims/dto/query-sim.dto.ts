@@ -11,7 +11,7 @@ import {
 } from 'class-validator';
 import { Type, Transform } from 'class-transformer';
 import { ApiPropertyOptional } from '@nestjs/swagger';
-import { SimStatus } from '../../types/common';
+import { SIM_STATUS_DESCRIPTION, SimStatus } from '../../types/common';
 import { VinaphoneSimStatus } from '../../sync/vinaphone-api.types';
 
 // Allowed sortable columns (whitelist to prevent arbitrary field injection)
@@ -82,8 +82,7 @@ export class QuerySimDto {
 
   @ApiPropertyOptional({
     enum: SimStatus,
-    description:
-      '1=Mới, 2=Đã hoạt động, 3=Đã xác nhận, 4=Đã hủy, 5=Đã khoá, 6=Chờ huỷ , 7=Chờ thu hồi, 8=Chờ khoá',
+    description: SIM_STATUS_DESCRIPTION,
   })
   @IsOptional()
   @Type(() => Number)
