@@ -50,7 +50,7 @@ Vercel (vinaphone-dashboard)
         ▼
   EC2 Public IP / Domain
         │
-     Nginx :443
+     Nginx :443 (vinaphone-m2m-infra)
         │
      NestJS API :3000 (Docker)
         │
@@ -59,39 +59,16 @@ Vercel (vinaphone-dashboard)
 
 ---
 
-## 1. EC2 instance setup (one-time)
+## 1. EC2 and ingress
 
-```bash
-# SSH into your EC2 instance, then:
-bash deploy/setup-ec2.sh
-```
-
-> Requires Ubuntu 22.04+. Opens ports **80** and **443** in the EC2 Security Group.
+The `vinaphone-m2m-infra` repository manages EC2 bootstrap, Nginx, DNS, TLS
+and monitoring. Prepare the edge deployment to create the external
+`vinaphone-edge` network before deploying this Compose configuration.
+The API joins that network and keeps its default network to reach PostgreSQL.
 
 ---
 
-## 2. SSL certificate (one-time)
-
-Point your domain's **A record** to the EC2 public IP, then:
-
-```bash
-sudo certbot certonly --standalone -d your-domain.com
-
-mkdir -p ~/vinaphone-m2m/certs
-sudo cp /etc/letsencrypt/live/your-domain.com/fullchain.pem ~/vinaphone-m2m/certs/
-sudo cp /etc/letsencrypt/live/your-domain.com/privkey.pem   ~/vinaphone-m2m/certs/
-sudo chown $USER:$USER ~/vinaphone-m2m/certs/*
-```
-
-Auto-renew cron (add via `crontab -e`):
-
-```cron
-0 3 * * * certbot renew --quiet --deploy-hook "docker compose -f ~/vinaphone-m2m/docker-compose.prod.yml restart nginx"
-```
-
----
-
-## 3. GitHub repository secrets
+## 2. GitHub repository secrets
 
 Go to **Settings → Secrets and variables → Actions** and add:
 
@@ -144,10 +121,10 @@ IMAGE_TAG=latest
 
 ---
 
-## 4. Deploy
+## 3. Deploy
 
-Push to the `main` branch. GitHub Actions builds and pushes the Docker image, then updates
-the Compose stack on EC2. The API container runs `prisma migrate deploy` before starting
+Merge a pull request into `main`. GitHub Actions builds and pushes the Docker image,
+then updates PostgreSQL and the API on EC2. The API container runs `prisma migrate deploy` before starting
 NestJS, so all pending migrations are applied automatically. The API may be briefly
 unavailable while Compose replaces the container and migrations run. If startup fails,
 inspect the API container logs before retrying; do not reset the database.
@@ -159,7 +136,7 @@ API cannot safely serve requests because it has no account filter.
 
 ---
 
-## 5. Vercel dashboard configuration
+## 4. Vercel dashboard configuration
 
 In **vinaphone-dashboard** on Vercel, set the environment variable:
 

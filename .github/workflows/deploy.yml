@@ -79,7 +79,7 @@ jobs:
           host: ${{ secrets.EC2_HOST }}
           username: ${{ secrets.EC2_USER }}
           key: ${{ secrets.EC2_SSH_KEY }}
-          source: "deploy/docker-compose.prod.yml,deploy/nginx.conf"
+          source: deploy/docker-compose.prod.yml
           target: "/home/${{ secrets.EC2_USER }}/vinaphone-m2m"
           strip_components: 1
 
@@ -100,6 +100,8 @@ jobs:
 
             cd ~/vinaphone-m2m
 
+            docker network inspect vinaphone-edge >/dev/null
+
             # Write the .env file safely (avoids shell interpolation of secret content)
             printf '%s\n' "$ENV_FILE_CONTENT" > .env
 
@@ -108,8 +110,14 @@ jobs:
             docker pull "${DEPLOY_IMAGE}:latest"
 
             # Bring up services (runs migrations via CMD in Dockerfile)
+            # Keep legacy ingress and DNS running until the separate edge cutover.
             IMAGE_TAG=latest IMAGE_FULL="$DEPLOY_IMAGE" \
-              docker compose -f docker-compose.prod.yml up -d --remove-orphans
+              docker compose -f docker-compose.prod.yml up -d postgres api
+
+            refresh="$HOME/vinaphone-m2m-observability/reconcile-alloy.sh"
+            if [ -f "$refresh" ] && ! sh "$refresh"; then
+              echo "Warning: update the Alloy log sources after this deploy." >&2
+            fi
 
             # Clean up dangling images
             docker image prune -f
